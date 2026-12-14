@@ -31,8 +31,10 @@ assert.ok(!layoutHeader.includes('href="#/lista"'));
 assert.ok(!layoutHeader.includes('modulos-brief'));
 assert.ok(!vm.runInContext("htmlTopo('Brief')",brief).includes('href="#/layout'));
 console.log('20 verificações aprovadas: entradas separadas, rotas antigas, permissões e rascunhos.');
-// Ausência de sessão encaminha automaticamente; nunca oferece validação manual.
-vm.runInContext("var AUTH={temCracha:()=>false};ACESSO_PAINEL='painel';renderAcessoPainel({innerHTML:''})",brief);
-assert.equal(legacyLocation.redirect,'https://leogpereira-afk.github.io/painel-impresilk/');
+// Sem crachá a entrada é nesta tela (Google ou senha), não um salto ao Painel.
+const destinoAntes = legacyLocation.redirect;
+vm.runInContext("var AUTH={temCracha:()=>false,cracha:()=>''};ACESSO_PAINEL='painel';var html='';renderAcessoPainel({set innerHTML(v){html=v},get innerHTML(){return html}})",brief);
+assert.equal(legacyLocation.redirect, destinoAntes);
 assert.ok(!source.includes('id="validar-acesso"'));
-console.log('Entrada sem sessão: redirecionamento automático e ausência do botão confirmados.');
+assert.match(source, /EntradaGoogle\.entrarSistema\('brief', CHAVE_CRACHA\)/);
+console.log('Entrada sem sessão: fica no Brief, com Google, e sem o botão de validar.');
