@@ -601,6 +601,20 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--i
 .cartao-login .logo { display: block; margin: 0 auto 6px; height: 58px; }
 .cartao-login h1 { text-align: center; font-size: 1.2rem; margin-bottom: 2px; }
 .cartao-login .sub { text-align: center; color: var(--cinza); font-size: .86rem; margin-bottom: 18px; }
+.entrando-texto { text-align: center; color: var(--cinza); font-family: 'Poppins', sans-serif; font-weight: 500; margin: 18px 0 4px; }
+.login-google { display: flex; flex-direction: column; align-items: center; gap: 8px; width: 100%; margin-bottom: 4px; }
+.login-google-rotulo { font-family: 'Poppins', sans-serif; font-weight: 600; font-size: .92rem; margin: 0; color: var(--tinta); }
+#lg-google-botao { width: 100%; min-height: 44px; display: flex; justify-content: center; }
+.login-senha-link {
+  display: block; width: 100%; margin: 8px 0 4px; background: none; border: 0;
+  padding: 10px 4px; min-height: 44px; cursor: pointer; text-align: center;
+  font-family: 'Poppins', sans-serif; font-weight: 600; font-size: .86rem;
+  color: var(--indigo); text-decoration: underline;
+}
+.login-senha-link:hover { color: var(--indigo-escuro); }
+.login-google[hidden],
+.login-senha-link[hidden],
+#login-senha[hidden] { display: none !important; }
 
 /* Revisão */
 .pendencias li { margin-left: 20px; color: var(--perigo); font-weight: 600; padding: 2px 0; }
