@@ -3,10 +3,10 @@
 //
 // DISCIPLINA: bump no CACHE (v1 → v2 → …) A CADA deploy, senão os aparelhos
 // ficam presos na versão antiga.
-const CACHE = 'brief-shell-v65';
+const CACHE = 'brief-shell-v66';
 const SHELL = [
   './silk-design.css', './silk-compacto.webp',
-  './', 'index.html', 'layout.html', 'manifest-layout.webmanifest', 'config.js', 'store.js', 'auth.js?v=56', 'app.js?v=65', 'snippets/entrada-google.js?v=65', 'layout-drafts.js?v=61', 'styles.css?v=62', 'pdf.js', 'prancha.js?v=64', 'favicon.svg',
+  './', 'index.html', 'layout.html', 'manifest-layout.webmanifest', 'config.js', 'store.js?v=66', 'auth.js?v=56', 'app.js?v=66', 'snippets/entrada-google.js?v=65', 'layout-drafts.js?v=66', 'styles.css?v=66', 'pdf.js', 'prancha.js?v=64', 'favicon.svg',
   'silk-dashboard.webp', 'manifest.webmanifest', 'logo-impresilk.png', 'logo-impresilk-branco.png',
   'libs/jspdf.umd.min.js', 'libs/pdf-assets.js', 'libs/zip.js',
   'fonts/Poppins-500.woff2', 'fonts/Poppins-600.woff2', 'fonts/Poppins-700.woff2',

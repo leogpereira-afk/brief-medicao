@@ -741,6 +741,11 @@ button:focus-visible,a:focus-visible,summary:focus-visible,[role="button"]:focus
 
 /* Finalização diretamente na lista, sem botões aninhados. */
 .brief-linha{display:flex;align-items:center;gap:16px;background:var(--card,#fff);border:1px solid #e5e5ef;border-radius:16px;margin-bottom:12px;padding-right:16px;overflow:hidden}
+/* O navegador conserva todas as visitas para busca e teclado. Fora da
+   área visível, o desenho pode esperar até a aproximação da rolagem. */
+@media screen {
+  #lista-cards .brief-linha { content-visibility:auto; contain-intrinsic-block-size:auto 124px; }
+}
 .brief-linha .cartao-brief{flex:1;min-width:0;margin:0;box-shadow:none;border:0;border-radius:0}
 .brief-baixa{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}.brief-baixa button{min-height:44px;white-space:nowrap}
 .brief-resultado{max-width:300px;padding:12px;font-size:14px}.brief-resultado small{display:block;margin-top:6px}.brief-resultado p{overflow-wrap:anywhere}.brief-arquivo{margin-bottom:16px}

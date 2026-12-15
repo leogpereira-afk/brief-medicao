@@ -351,6 +351,7 @@ let _ultimoBriefRender = '';
 function ehDesktop() { return window.matchMedia('(min-width: 900px)').matches; }
 
 STORE.onSync((status, pendentes) => {
+  const filaMudou = SYNC_ESTADO.pendentes !== pendentes;
   SYNC_ESTADO = { status, pendentes };
   const chip = $('#chip-sync');
   // Enquanto o usuário está sincronizando pelo botão, não sobrescreve o
@@ -372,7 +373,7 @@ STORE.onSync((status, pendentes) => {
   // Os selos "⏳ subindo…" e "⚠ NÃO SUBIU" são um retrato do momento em que a
   // lista foi desenhada. Sem redesenhar ao fim do sync, o cartão ficava
   // "subindo…" pra sempre e o vendedor tocava de novo achando que falhou.
-  if (ROTA.nome === 'lista' && typeof _refreshCards === 'function' && !_sincronizando) _refreshCards();
+  if (filaMudou && ROTA.nome === 'lista' && typeof _refreshCards === 'function' && !_sincronizando) _refreshCards();
 });
 
 // Resumo em linguagem simples do que difere entre as duas versões, pro usuário
@@ -429,8 +430,7 @@ function _tratarConflito(local, servidor) {
   const intent = local && local.id ? _intencoes.get(local.id) : null;
   if (intent && intent.tentativas < 2 && (Date.now() - intent.em) < 60000) {
     intent.tentativas++;
-    STORE.aceitarServidor(servidor);
-    const atual = STORE.getOS(servidor.id);
+    const atual = STORE.aceitarServidor(servidor) && STORE.getOS(servidor.id);
     if (atual) {
       gravarBriefing(atual, intent.mudar);
       if (BRIEF && BRIEF.id === servidor.id) BRIEF = STORE.getOS(servidor.id);
@@ -472,7 +472,7 @@ function _tratarConflito(local, servidor) {
   );
   $('.btn-serv', m).onclick = () => {
     const aplicar = () => {
-      STORE.aceitarServidor(servidor);
+      if (!STORE.aceitarServidor(servidor)) return toast('Versão não salva. Confira o espaço deste aparelho.', 'erro');
       if (BRIEF && BRIEF.id === servidor.id) BRIEF = STORE.getOS(servidor.id);
       m.remove(); renderApp(); toast('Versão do outro aparelho aplicada');
       _proximoConflito();
@@ -485,13 +485,14 @@ function _tratarConflito(local, servidor) {
     } else aplicar();
   };
   $('.btn-minha', m).onclick = () => {
-    STORE.sobrescreverServidor(local);
+    if (!STORE.sobrescreverServidor(local)) return toast('Versão não salva. Confira o espaço deste aparelho.', 'erro');
     m.remove(); toast('Sua versão foi mantida e reenviada');
     _proximoConflito();
   };
 }
 
-STORE.on('quota', () => toast('Memória do aparelho cheia — briefings novos podem não estar sendo salvos. Sincronize e apague briefings antigos.', 'erro'));
+STORE.on('quota', () => toast('Espaço local insuficiente. Confira as pendências antes de fechar ou limpar este navegador.', 'erro'));
+STORE.on('sem-confirmacao', mensagem => toast(mensagem, 'erro'));
 STORE.on('restauracao-servidor', (d) => {
   toast((d && d.n) + ' briefing(s) do backup estavam mais novos no servidor e foram mantidos como estão lá.', 'sucesso');
 });
@@ -499,8 +500,6 @@ STORE.on('item-descartado', (d) => {
   const cli = d && d.item && d.item.os && d.item.os.cliente ? ' de ' + d.item.os.cliente : '';
   toast('O briefing' + cli + ' não conseguiu subir pro design. Ele está marcado na lista com "NÃO SUBIU" — toque pra tentar de novo.', 'erro');
 });
-
-window.addEventListener('beforeunload', e => { if (rascunhoProducao() || rascunhoProjeto()) { e.preventDefault(); e.returnValue = ''; } });
 
 window.addEventListener('hashchange', () => { lerRota(); renderApp(); });
 
@@ -607,7 +606,15 @@ function destinoAposLogin(papel) {
 }
 
 async function ligarServicosDeSessao() {
-  if (servicosDeSessaoLigados) return;
+  if (servicosDeSessaoLigados) {
+    // Os temporizadores são únicos. O rascunho depende de
+    // quem acabou de entrar, mesmo sem recarregar a página.
+    if (SISTEMA_LAYOUT && draftKey !== chaveLayout()) {
+      await recuperarLayouts();
+      renderApp();
+    }
+    return;
+  }
   servicosDeSessaoLigados = true;
   await recuperarLayouts();
   if ('serviceWorker' in navigator) { try { navigator.serviceWorker.register('sw.js'); } catch (e) {} }
@@ -810,6 +817,7 @@ function podeCriar() { return SESSAO && (SESSAO.papel === 'vendedor' || SESSAO.p
 // Texto do botão de sincronização, a partir do estado atual.
 function rotuloSync(status, pendentes) {
   if (status === 'ok') return 'Dados atualizados';
+  if (status === 'armazenamento') return 'Falha ao salvar neste aparelho';
   if (status === 'pending') {
     // Item que já falhou várias vezes não pode se esconder atrás do rótulo de
     // fila saudável: o vendedor precisa saber que tem algo precisando de ajuda.
@@ -891,11 +899,12 @@ async function sincronizarAgora() {
     // Coincidiu com um pull de fundo? Espera ele terminar e tenta de novo, em
     // vez de acusar "servidor fora" com o servidor no ar.
     if (r && r.pulou) { await new Promise(res => setTimeout(res, 900)); r = await STORE.pull(() => renderApp()); }
-    await STORE.trySync();
+    await STORE.trySync({agora:true});
     const pend = (STORE.getQueue() || []).length;
     if (!navigator.onLine) toast('Sem conexão agora. Sincroniza sozinho quando voltar o sinal.', 'erro');
     else if (!r) toast('Não consegui falar com o servidor agora. O que você fez está salvo neste aparelho.', 'erro');
-    else if (r.pulou && pend === 0) toast('Sincronização já estava rodando — está tudo em dia.', 'sucesso');
+    else if (r.falhaLocal) toast('Não foi possível guardar a atualização neste aparelho.', 'erro');
+    else if (r.pulou && pend === 0) toast('Sincronização ainda em andamento.');
     else if (pend > 0) toast(pend + ' item(ns) ainda na fila. Continua tentando sozinho.', 'erro');
     else toast('Tudo sincronizado ✓', 'sucesso');
   } catch (e) {
@@ -945,6 +954,11 @@ function abrirMenu() {
 // e ele nem via o chip pra desligar. O rascunho do editor de fichas também
 // sobrevivia e voltava como se fosse o que está salvo.
 function zerarEstadoDeTela() {
+  draftKey = ''; draftLast = ''; draftConflito = false;
+  clearTimeout(_timerSalvar);
+  _salvarPendente = false;
+  _baseEdicao = null;
+  _fotosEmEdicao.clear();
   FILTROS = filtrosZerados();
   PROD = prodVazio();
   PROJ = projVazio();
@@ -969,7 +983,14 @@ function sairDaConta() {
     '<button class="botao btn-sair">Sair</button></div>'
   );
   $('.btn-cancelar', m).onclick = () => m.remove();
-  $('.btn-sair', m).onclick = () => {
+  $('.btn-sair', m).onclick = async () => {
+    if (draftKey) {
+      draftPendente?.();
+      await draftQueue;
+      if (!draftLast) { toast('Exporte o PDF antes de sair. O rascunho não foi salvo.', 'erro'); return; }
+      draftKey = '';
+    }
+    if (flushSalvar() === false) return;
     m.remove();
     sairDoGoogle();
     STORE.setUser(null); AUTH.esquecer(); SESSAO = null;
@@ -1003,7 +1024,14 @@ function sairDaConta() {
 function renderApp() {
   if (typeof LAYOUT_DRAFTS !== 'undefined') queueMicrotask(() => { melhorarControles(); salvarLayouts(); });
   const app = $('#app');
-  flushSalvar(); // nunca redesenhar por cima de digitação ainda não gravada
+  if (SESSAO && flushSalvar() === false) {
+    // Mantém os campos atuais para revisão. Não descarta o texto ao navegar.
+    if (BRIEF && (ROTA.nome !== 'editor' || ROTA.id !== BRIEF.id)) {
+      ROTA = { nome:'editor', id:BRIEF.id };
+      history.replaceState(null,'','#/editar/' + BRIEF.id);
+    }
+    return;
+  }
   if (ENTRADA_EM_CURSO) return renderEntrando(app);
   if (!SESSAO || (SISTEMA_LAYOUT && !podeUsarLayout())) {
     if (SESSAO) { ACESSO_PAINEL = 'sem-acesso'; return renderAcessoPainel(app); }
@@ -1505,39 +1533,97 @@ function rascunhoProjeto() {
 
 let draftKey = '', draftLast = '', draftStatus = 'Preparando salvamento local…';
 let draftQueue = Promise.resolve();
+let draftRevision = 0, draftPendente = null, draftGravando = false, draftConflito = false;
+function dadosLayout() {
+  return { version:1, producao:{...PROD,buscando:false}, projeto:{...PROJ,buscando:false}, lote:LOTE };
+}
+function chaveLayout() {
+  const user = SESSAO && (SESSAO.usuario || SESSAO.id);
+  return user ? 'v1:' + String(user).toLowerCase() : '';
+}
 async function recuperarLayouts() {
   if (!SISTEMA_LAYOUT || !SESSAO || !podeUsarLayout() || typeof LAYOUT_DRAFTS === 'undefined') return;
-  const user = SESSAO.usuario || SESSAO.id;
-  if (!user) return;
-  draftKey = 'v1:' + String(user).toLowerCase();
+  const key = chaveLayout();
+  if (!key) return;
+  draftKey = '';
+  draftRevision = 0;
+  draftLast = '';
+  draftConflito = false;
   try {
-    const saved = await LAYOUT_DRAFTS.read(draftKey);
-    if (saved && saved.version === 1 && Array.isArray(saved.producao?.setores) && Array.isArray(saved.projeto?.imagens)) {
+    const saved = await LAYOUT_DRAFTS.read(key);
+    if (chaveLayout() !== key) return;
+    if (saved) {
+      if (saved.version !== 1 || !Array.isArray(saved.producao?.setores) || !Array.isArray(saved.projeto?.imagens)) {
+        throw new Error('Rascunho incompatível');
+      }
       PROD = Object.assign(prodVazio(), saved.producao, { buscando:false });
       PROJ = Object.assign(projVazio(), saved.projeto, { buscando:false });
       LOTE = saved.lote && Array.isArray(saved.lote.itens) ? saved.lote : null;
+      draftRevision = saved.revision ?? 0;
       draftStatus = 'Rascunho recuperado deste navegador';
     } else draftStatus = 'Salvamento automático neste navegador';
+    draftKey = key;
+    draftLast = JSON.stringify(dadosLayout());
   } catch { draftStatus = 'Salvamento local indisponível. Gere o PDF antes de sair.'; }
 }
 function salvarLayouts() {
-  if (!SISTEMA_LAYOUT || !draftKey || !SESSAO || draftKey !== 'v1:' + String(SESSAO.usuario || SESSAO.id).toLowerCase()) return;
-  const data = { version:1, producao:{...PROD,buscando:false}, projeto:{...PROJ,buscando:false}, lote:LOTE };
-  const serial = JSON.stringify(data);
-  if (serial === draftLast) return;
+  if (!SISTEMA_LAYOUT || !draftKey || draftConflito || draftKey !== chaveLayout()) return;
+  // Agrupar eventos antes de copiar as artes. A fila representa inclusive
+  // a escrita agendada, para que "Voltar" e "Sair" possam esperar por ela.
+  if (draftPendente) { draftPendente.renovar(); return; }
   const key = draftKey;
-  draftLast = serial;
-  draftStatus = 'Salvando rascunho neste navegador…'; atualizarEstadoRascunho();
-  draftQueue = draftQueue.catch(() => {}).then(() => LAYOUT_DRAFTS.write(key, JSON.parse(serial))).then(() => {
-    if (draftKey !== key || draftLast !== serial) return;
+  let liberar;
+  const espera = new Promise(resolve => { liberar = resolve; });
+  const ate = Date.now() + 250;
+  let timer = setTimeout(liberar, 36);
+  draftPendente = () => { clearTimeout(timer); liberar(); };
+  draftPendente.renovar = () => {
+    clearTimeout(timer);
+    timer = setTimeout(liberar, Math.max(0, Math.min(36, ate - Date.now())));
+  };
+  draftQueue = draftQueue.then(() => espera).then(async () => {
+    draftPendente = null;
+    if (draftKey !== key || chaveLayout() !== key || draftConflito) return;
+    const data = dadosLayout();
+    const serial = JSON.stringify(data);
+    if (serial === draftLast) return;
+    // Abrir um modo vazio em uma segunda aba não deve criar outra revisão.
+    if (!draftRevision && !data.lote &&
+        JSON.stringify({...data.projeto, _aberto:undefined}) === JSON.stringify(projVazio()) &&
+        JSON.stringify({...data.producao, _aberto:undefined}) === JSON.stringify(prodVazio())) return;
+    draftGravando = true;
+    draftStatus = 'Salvando rascunho neste navegador…'; atualizarEstadoRascunho();
+    await LAYOUT_DRAFTS.write(key, JSON.parse(serial), draftRevision);
+    if (draftKey !== key || chaveLayout() !== key) return;
+    draftRevision++;
+    draftLast = serial;
     draftStatus = 'Rascunho salvo neste navegador · ' + new Date().toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'});
     atualizarEstadoRascunho();
-  }).catch(() => {
-    if (draftKey !== key || draftLast !== serial) return;
-    draftLast = ''; draftStatus = 'Não foi possível salvar o rascunho. Gere o PDF antes de sair.';
+  }).catch(erro => {
+    if (draftKey !== key || chaveLayout() !== key) return;
+    draftLast = '';
+    draftConflito = erro?.name === 'ConflitoRascunho';
+    draftStatus = draftConflito
+      ? 'Outra aba salvou uma versão mais recente. Esta edição não foi salva. Exporte o PDF antes de recarregar.'
+      : 'Não foi possível salvar o rascunho. Gere o PDF antes de sair.';
     atualizarEstadoRascunho();
-  });
+  }).finally(() => { draftGravando = false; });
 }
+window.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') {
+    draftPendente?.();
+    flushSalvar();
+  }
+});
+window.addEventListener('beforeunload', e => {
+  draftPendente?.();
+  const gravado = flushSalvar();
+  if (!gravado || draftPendente || draftGravando || draftConflito || (draftKey && !draftLast) ||
+      rascunhoProducao() || rascunhoProjeto()) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
 function atualizarEstadoRascunho() {
   const el = $('#layout-save-state'); if (el) el.textContent = draftStatus;
 }
@@ -1796,9 +1882,12 @@ function limparCabecalhoSeTrocou(g, numero) {
 async function buscarOSProducao() {
   const numero = String(PROD.osNumero || '').trim();
   if (!numero) { PROD.erroOS = 'Digite o número da O.S. — ou preencha o cabeçalho à mão logo abaixo.'; renderApp(); return; }
+  const ativo = PROD, tela = ROTA;
+  const aindaAtual = () => PROD === ativo && tela === ROTA && String(ativo.osNumero || '').trim() === numero;
   PROD.buscando = true; PROD.erroOS = ''; renderApp();
   try {
     const res = await STORE.apiFn('mubisys', { action: 'buscarOS', numero });
+    if (!aindaAtual()) return;
     if (res && res.encontrado && res.os) {
       PROD.os = res.os;
       // Só preenche o que o designer ainda não digitou: nunca sobrescreve
@@ -1823,11 +1912,12 @@ async function buscarOSProducao() {
         '. Preencha o cabeçalho à mão — a prancha sai igual.';
     }
   } catch {
+    if (!aindaAtual()) return;
     limparCabecalhoSeTrocou(PROD, numero);
     PROD.erroOS = 'Sem conexão agora. Preencha o cabeçalho à mão — a prancha sai igual.';
   } finally {
-    PROD.buscando = false;
-    renderApp();
+    ativo.buscando = false;
+    if (PROD === ativo && tela === ROTA) renderApp();
   }
 }
 
@@ -2069,9 +2159,12 @@ function renderLayoutProjeto(app) {
 async function buscarOSProjeto() {
   const numero = String(PROJ.osNumero || '').trim();
   if (!numero) { PROJ.erroOS = 'Digite o número da O.S. — ou preencha o cabeçalho à mão logo abaixo.'; renderApp(); return; }
+  const ativo = PROJ, tela = ROTA;
+  const aindaAtual = () => PROJ === ativo && tela === ROTA && String(ativo.osNumero || '').trim() === numero;
   PROJ.buscando = true; PROJ.erroOS = ''; renderApp();
   try {
     const res = await STORE.apiFn('mubisys', { action: 'buscarOS', numero });
+    if (!aindaAtual()) return;
     if (res && res.encontrado && res.os) {
       PROJ.os = res.os;
       // Só preenche o que ainda não foi digitado à mão -- mas trocando de O.S.
@@ -2094,11 +2187,12 @@ async function buscarOSProjeto() {
         '. Preencha o cabeçalho à mão — a prancha sai igual.';
     }
   } catch {
+    if (!aindaAtual()) return;
     limparCabecalhoSeTrocou(PROJ, numero);
     PROJ.erroOS = 'Sem conexão agora. Preencha o cabeçalho à mão — a prancha sai igual.';
   } finally {
-    PROJ.buscando = false;
-    renderApp();
+    ativo.buscando = false;
+    if (PROJ === ativo && tela === ROTA) renderApp();
   }
 }
 
@@ -2601,6 +2695,7 @@ async function salvarLoteNoBriefing(loteRecebido) {
   for (const p of LOTE.itens) {
     if (!p.imagemId && p.imagem) {
       p.imagemId = await STORE.salvarFotoBase64(p.imagem, p.imagem.startsWith('data:image/png') ? 'image/png' : 'image/jpeg', 'prancha_' + STORE.uuid().slice(0, 12));
+      if (!p.imagemId) throw new Error('não foi possível guardar a imagem da prancha');
       p._bytes = Math.round(p.imagem.length * 0.75);
     }
   }
@@ -2754,57 +2849,104 @@ function faltaCliente(b) {
 function criarNovo() {
   if (!podeCriar()) { location.hash = '#/lista'; return; }
   const b = novoBriefing();
-  STORE.saveOS(JSON.parse(JSON.stringify(b)));
+  if (!STORE.saveOS(b)) return toast('Não foi possível criar o briefing. Confira o espaço neste aparelho.', 'erro');
   location.hash = '#/editar/' + b.id;
 }
 
 let _timerSalvar = null;
 let _salvarPendente = false;
+let _baseEdicao = null;
+const _fotosEmEdicao = new Set();
+
+function fotosDaVisita(b) {
+  const ids = (b.croquis || []).map(c => c.id);
+  for (const item of b.itens || []) for (const f of item.fotos || []) ids.push(f.id);
+  for (const v of b.pranchas || []) for (const p of v.itens || []) if (p.imagemId) ids.push(p.imagemId);
+  return new Set(ids);
+}
+
+// Comparar com a versão efetivamente aberta. Campos independentes se somam.
+// Duas edições da mesma lista de itens exigem revisão, pois a posição de um
+// item ou foto pode ter mudado na outra aba.
+function combinarEdicao(base, edicao, atual) {
+  if (!atual || !base || base.id !== atual.id || atual.id !== edicao.id) return null;
+  const unida = {...edicao};
+  for (const campo of new Set([...Object.keys(base), ...Object.keys(atual)])) {
+    if (campo === 'atualizadoEm' || campo === 'atualizadoPor') continue;
+    const anterior = JSON.stringify(base[campo]);
+    const outro = JSON.stringify(atual[campo]);
+    if (anterior === outro) continue;
+    const meu = JSON.stringify(edicao[campo]);
+    if (campo !== 'numeroBrief' && meu !== anterior && meu !== outro) return null;
+    if (['situacao','apagadoEm','medidorAtribuido','vendedorUsuario'].includes(campo) && meu !== outro) return null;
+    if (outro === undefined) delete unida[campo];
+    else unida[campo] = atual[campo];
+  }
+  return unida;
+}
+
 function salvarRascunho(imediato) {
-  if (!BRIEF) return;
+  if (!BRIEF || !SESSAO) return false;
   BRIEF.atualizadoEm = new Date().toISOString();
   BRIEF.atualizadoPor = SESSAO.nome;
   clearTimeout(_timerSalvar);
-  const gravar = () => {
-    _salvarPendente = false;
-    if (!BRIEF) return true;
-    // Não ressuscita um briefing que outro aparelho mandou pra lixeira.
-    const armazenado = STORE.getOS(BRIEF.id);
-    if (armazenado && armazenado.apagadoEm && !BRIEF.apagadoEm) {
-      BRIEF = null;
-      toast('Este briefing foi movido pra lixeira em outro aparelho. Não dá pra salvar por cima.', 'erro');
-      if (ROTA.nome === 'editor') location.hash = '#/lista';
-      return false;
-    }
-    const ok = STORE.saveOS(JSON.parse(JSON.stringify(BRIEF)));
-    const hora = new Date();
-    const hhmm = pad2(hora.getHours()) + ':' + pad2(hora.getMinutes());
-    const s = $('#salvo-info');
-    const r = $('#salvo-rodape');
-    if (ok) {
-      if (s) s.textContent = 'Salvo automaticamente · ' + hhmm;
-      if (r) { r.textContent = '✓ Salvo às ' + hhmm; r.classList.remove('erro'); }
-    } else {
-      // Memória do aparelho cheia: NÃO mente que salvou. Avisa e pede espaço.
-      if (s) s.textContent = '⚠ Não salvou — memória cheia';
-      if (r) { r.textContent = '⚠ Não salvou — memória cheia'; r.classList.add('erro'); }
-      toast('Memória do aparelho cheia — este briefing NÃO foi salvo. Sincronize e apague briefings antigos antes de continuar.', 'erro');
-    }
-    return ok;
-  };
-  if (imediato) return gravar();
-  _salvarPendente = true; _timerSalvar = setTimeout(gravar, 600);
+  _salvarPendente = true;
+  if (imediato) return flushSalvar();
+  _timerSalvar = setTimeout(flushSalvar, 600);
   return true;
 }
 
-// Grava AGORA o que estiver esperando o tempinho do autosave. Chamado antes de
-// qualquer redesenho da tela: o redesenho refaz os campos a partir do BRIEF, e
-// sem isso o que o vendedor digitou nos últimos instantes sumiria da tela.
 function flushSalvar() {
-  if (!_salvarPendente || !BRIEF) return;
+  if (!_salvarPendente || !BRIEF) return true;
   clearTimeout(_timerSalvar);
+  const atual = STORE.getOS(BRIEF.id);
+  const unida = combinarEdicao(_baseEdicao, BRIEF, atual);
+  const topo = $('#salvo-info');
+  const rodape = $('#salvo-rodape');
+  const avisar = mensagem => {
+    if (topo) topo.textContent = mensagem;
+    if (rodape) { rodape.textContent = mensagem; rodape.classList.add('erro'); }
+    toast(mensagem, 'erro');
+    return false;
+  };
+  if (!unida) return avisar('Outra aba ou aparelho alterou esta visita. Não salvou. Copie suas alterações antes de recarregar.');
+  const ids = fotosDaVisita(unida);
+  const fotosRemovidas = [...fotosDaVisita(atual)].filter(id => !ids.has(id));
+  const fotosNovas = [..._fotosEmEdicao].filter(id => ids.has(id));
+  if (!STORE.saveOS(unida, { fotosRemovidas, fotosNovas })) {
+    return avisar('Não salvou neste aparelho. Confira o espaço disponível e tente de novo.');
+  }
+  for (const id of _fotosEmEdicao) if (!ids.has(id)) STORE.delFoto(id).catch(() => {});
+  _fotosEmEdicao.clear();
   _salvarPendente = false;
-  STORE.saveOS(JSON.parse(JSON.stringify(BRIEF)));
+  // Até o novo desenho, a base é o que o usuário realmente está vendo.
+  // Substituir uma lista aqui deixaria os campos presos aos itens antigos.
+  const visivel = BRIEF;
+  if (unida.numeroBrief) visivel.numeroBrief = unida.numeroBrief;
+  _baseEdicao = JSON.parse(JSON.stringify(visivel));
+  const alteradaFora = Object.keys(unida).some(k => unida[k] !== visivel[k]) ||
+    Object.keys(visivel).some(k => !(k in unida));
+  if (alteradaFora && ROTA.nome === 'editor') {
+    Promise.resolve().then(() => {
+      if (BRIEF !== visivel || _salvarPendente || ROTA.nome !== 'editor' || !document.activeElement) return;
+      const campo = document.activeElement;
+      if (campo !== document.body && !campo.id) return;
+      const inicio = campo.selectionStart, fim = campo.selectionEnd;
+      renderApp();
+      const novo = campo.id && document.getElementById(campo.id);
+      if (novo) {
+        novo.focus({preventScroll:true});
+        if (inicio != null) novo.setSelectionRange?.(inicio, fim);
+      }
+      const info = $('#salvo-rodape');
+      if (info) info.textContent = '✓ Salvo com as alterações da outra aba';
+    });
+  }
+  const hora = new Date();
+  const hhmm = pad2(hora.getHours()) + ':' + pad2(hora.getMinutes());
+  if (topo) topo.textContent = 'Salvo automaticamente · ' + hhmm;
+  if (rodape) { rodape.textContent = '✓ Salvo às ' + hhmm; rodape.classList.remove('erro'); }
+  return true;
 }
 
 // Cada pendência sabe pra QUAL etapa (e item) ela leva, pra virar um atalho na
@@ -3025,9 +3167,7 @@ function renderLista(app) {
 
   ligarTopo();
   const novoTopo = $('#novo-brief-topo'); if (novoTopo) novoTopo.onclick = () => { location.hash='#/novo'; };
-  const atualizarVendedores = () => {
-    const lista = visiveisPraSessao();
-    const nomes = [...new Set(lista.map(b => b.vendedor).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  const atualizarVendedores = nomes => {
     const host = $('#chips-vendedores');
     host.innerHTML = '<span class="vendedores-rotulo">Vendedores</span>' + ['', ...nomes].map(v =>
       '<button type="button" class="chip ' + (FILTROS.vendedor === v ? 'marcado' : '') + '" aria-pressed="' + (FILTROS.vendedor === v) + '" data-vendedor="' + esc(v) + '">' + esc(v || 'Todos') + '</button>'
@@ -3044,15 +3184,19 @@ function renderLista(app) {
     $('#lista-cards').innerHTML = htmlCards(filt);
     // A contagem acompanha o filtro (antes ficava "48 de 48" fixo).
     const cont = $('#lista-contagem'); if (cont) cont.textContent = filt.length + ' de ' + todosAgora.length;
-    atualizarVendedores();
-    ligarCards();
+    atualizarVendedores([...new Set(todosAgora.map(b => b.vendedor).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'pt-BR')));
   };
   $('#brief-ativos').onclick = () => { FILTROS.arquivo = 'ativos'; FILTROS.status = ''; renderApp(); };
   $('#brief-finalizados').onclick = () => { FILTROS.arquivo = 'finalizados'; FILTROS.status = ''; renderApp(); };
-  atualizarVendedores();
+  atualizarVendedores(vendedores);
   _refreshCards = rerenderCards; // pra sincronização de fundo atualizar só os cartões
-  $('#f-texto').oninput = debounce(e => { FILTROS.texto = e.target.value; rerenderCards(); }, 250);
-  $('#f-os').oninput = debounce(e => { FILTROS.os = e.target.value; rerenderCards(); }, 250);
+  const procurar = campo => debounce(e => {
+    if (!e.target.isConnected || ROTA.nome !== 'lista') return;
+    FILTROS[campo] = e.target.value;
+    rerenderCards();
+  }, 120);
+  $('#f-texto').oninput = procurar('texto');
+  $('#f-os').oninput = procurar('os');
   $('#f-de').oninput = e => {
     e.target.value = mascaraData(e.target.value);
     FILTROS.deBr = e.target.value;
@@ -3128,29 +3272,29 @@ function htmlCards(lista) {
 }
 
 function ligarCards() {
-  $$('[data-baixa]').forEach(bt => bt.onclick = () => finalizarBriefing(STORE.getOS(bt.dataset.brief), bt.dataset.baixa));
-  $$('.cartao-brief').forEach(c => {
-    c.onclick = () => {
-      const id = c.dataset.id;
-      const b = STORE.getOS(id);
-      if (!b) return;
-      // Briefing que não subiu: tocar tenta enviar de novo, ali mesmo.
-      if (b._syncFalhou) {
-        delete b._syncFalhou; delete b._syncMotivo;
-        const ok = STORE.saveOS(b); // re-enfileira e tenta sincronizar
-        toast(ok ? 'Tentando enviar de novo…' : 'Memória cheia — apague briefings antigos primeiro', ok ? 'sucesso' : 'erro');
-        if (typeof _refreshCards === 'function') _refreshCards(); // tira o selo na hora
-        return;
-      }
-      const meu = norm(b.vendedorUsuario) === norm(SESSAO.usuario);
-      if (b.status === 'Concluído') { location.hash = '#/b/' + id; return; }
-      if (b.situacao !== 'enviado' && (meu || SESSAO.papel === 'admin')) location.hash = '#/editar/' + id;
-      else location.hash = '#/b/' + id;
-    };
-  });
-  // Botão do estado vazio "com filtro": limpa e redesenha.
-  const vl = $('#vazio-limpar');
-  if (vl) vl.onclick = () => { FILTROS = filtrosZerados(); renderApp(); };
+  // Uma ação para a lista inteira. Os filtros substituem apenas as linhas.
+  $('#lista-cards').onclick = e => {
+    const bt = e.target.closest('[data-baixa]');
+    if (bt) return finalizarBriefing(STORE.getOS(bt.dataset.brief), bt.dataset.baixa);
+    if (e.target.closest('#vazio-limpar')) { FILTROS = filtrosZerados(); renderApp(); return; }
+    const c = e.target.closest('.cartao-brief');
+    if (!c) return;
+    const id = c.dataset.id;
+    const b = STORE.getOS(id);
+    if (!b) return;
+    // Briefing que não subiu: tocar tenta enviar de novo, ali mesmo.
+    if (b._syncFalhou) {
+      delete b._syncFalhou; delete b._syncMotivo;
+      const ok = STORE.saveOS(b); // re-enfileira e tenta sincronizar
+      toast(ok ? 'Tentando enviar de novo…' : 'Não foi possível salvar. Confira o espaço disponível.', ok ? 'sucesso' : 'erro');
+      if (typeof _refreshCards === 'function') _refreshCards(); // tira o selo na hora
+      return;
+    }
+    const meu = norm(b.vendedorUsuario) === norm(SESSAO.usuario);
+    if (b.status === 'Concluído') { location.hash = '#/b/' + id; return; }
+    if (b.situacao !== 'enviado' && (meu || SESSAO.papel === 'admin')) location.hash = '#/editar/' + id;
+    else location.hash = '#/b/' + id;
+  };
 }
 
 /* ══════════════════ Editor (wizard) ══════════════════ */
@@ -3198,6 +3342,7 @@ function renderEditor(app) {
   const mesmaEtapa = _ultimaEtapaRender === ETAPA && _ultimoBriefRender === b.id;
   _ultimaEtapaRender = ETAPA; _ultimoBriefRender = b.id;
   BRIEF = b;
+  _baseEdicao = JSON.parse(JSON.stringify(b));
   if (!BRIEF.obsGerais) BRIEF.obsGerais = novoBriefing().obsGerais;
   if (!BRIEF.croquis) BRIEF.croquis = [];
   document.title = 'Briefing · ' + (BRIEF.cliente || 'novo');
@@ -3964,8 +4109,6 @@ function ligarEditor(cfg) {
   $$('[data-remover-croqui]').forEach(bt => bt.onclick = () => {
     const i = Number(bt.dataset.removerCroqui);
     confirmar('Remover desenho', 'Remover este desenho do briefing?', 'Remover', () => {
-      const c = BRIEF.croquis[i];
-      if (c) STORE.delFotoSync(c.id);
       BRIEF.croquis.splice(i, 1);
       salvarRascunho(true); renderApp();
     }, true);
@@ -4025,7 +4168,7 @@ function ligarEditor(cfg) {
     'O rascunho vai pra lixeira do admin e some da sua lista. Dá pra recuperar em até 30 dias.', 'Descartar', () => {
       BRIEF.apagadoEm = new Date().toISOString();
       BRIEF.apagadoPor = SESSAO.nome;
-      salvarRascunho(true);
+      if (!salvarRascunho(true)) { BRIEF.apagadoEm = null; BRIEF.apagadoPor = ''; return; }
       BRIEF = null;
       location.hash = '#/lista';
     }, true);
@@ -4088,7 +4231,6 @@ function ligarItem(cardEl, cfg) {
   const remover = $('[data-remover-item]', cardEl);
   if (remover) remover.onclick = () => confirmar('Remover item',
     'Remover este item e as fotos dele do briefing?', 'Remover', () => {
-      (item.fotos || []).forEach(f => STORE.delFotoSync(f.id));
       // Se veio da O.S., devolve a linha para a lista (dá pra trazer de novo)
       if (item.osKey) {
         const osIt = (BRIEF.osItens || []).find(x => (x.descricao || '') + '|' + (x.medidas || '') === item.osKey);
@@ -4112,7 +4254,7 @@ function ligarItem(cardEl, cfg) {
     if (trocar) trocar.onclick = () => input && input.click();
     if (rem) rem.onclick = () => confirmar('Remover foto', 'Remover a foto "' + def.rotulo + '"?', 'Remover', () => {
       const i = (item.fotos || []).findIndex(f => f.tipo === def.tipo && !f.arquivada);
-      if (i >= 0) { STORE.delFotoSync(item.fotos[i].id); item.fotos.splice(i, 1); salvarRascunho(true); renderApp(); }
+      if (i >= 0) { item.fotos.splice(i, 1); salvarRascunho(true); renderApp(); }
     }, true);
   });
 }
@@ -4121,22 +4263,29 @@ function ligarItem(cardEl, cfg) {
 // (upload lento × usuário fechando a tela).
 async function anexarFoto(file, briefId, itemId, tipoFoto) {
   toast('Comprimindo e salvando a foto…');
-  const fileId = await STORE.pushPhoto(file);
-  if (!fileId) { toast('Não consegui ler essa foto. Tente de novo.', 'erro'); return; }
-  if (!BRIEF || BRIEF.id !== briefId) return; // a tela mudou durante o upload
-  const salva = await STORE.getFoto(fileId);
-  const bytes = salva && salva.base64 ? Math.round(salva.base64.length * 0.75) : 0;
-  if (itemId === '@croqui') {
-    BRIEF.croquis.push({ id: fileId, bytes });
-  } else {
-    const item = BRIEF.itens.find(i => i.id === itemId);
-    if (!item) return;
-    const jaTem = (item.fotos || []).findIndex(f => f.tipo === tipoFoto && !f.arquivada);
-    if (jaTem >= 0) { STORE.delFotoSync(item.fotos[jaTem].id); item.fotos.splice(jaTem, 1); }
-    item.fotos.push({ id: fileId, tipo: tipoFoto, bytes });
+  const tela = ROTA;
+  let fileId, salva;
+  try {
+    fileId = await STORE.pushPhoto(file, { aguardarVisita:true });
+    if (fileId) salva = await STORE.getFoto(fileId);
+  } catch { /* aviso abaixo */ }
+  const croqui = itemId === '@croqui';
+  const item = BRIEF?.itens?.find(i => i.id === itemId);
+  if (!salva?.base64 || !BRIEF || BRIEF.id !== briefId || tela !== ROTA || (!croqui && !item)) {
+    if (fileId) await STORE.delFoto(fileId).catch(() => {});
+    toast('Foto não anexada. Retorne à visita e tente de novo.', 'erro');
+    return;
   }
-  salvarRascunho(true);
-  renderApp();
+  const bytes = Math.round(salva.base64.length * 0.75);
+  _fotosEmEdicao.add(fileId);
+  if (croqui) {
+    BRIEF.croquis.push({ id:fileId, bytes });
+  } else {
+    const jaTem = (item.fotos || []).findIndex(f => f.tipo === tipoFoto && !f.arquivada);
+    if (jaTem >= 0) item.fotos.splice(jaTem, 1);
+    item.fotos.push({ id:fileId, tipo:tipoFoto, bytes });
+  }
+  if (salvarRascunho(true)) renderApp();
 }
 
 function carregarThumbs() {
@@ -4151,13 +4300,16 @@ function carregarThumbs() {
   });
 }
 
+let ultimaLocalizacao = 0, ultimaBuscaOS = 0;
 function usarLocalizacao() {
+  const tela = ROTA, id = BRIEF.id, anterior = BRIEF.endereco, pedido = ++ultimaLocalizacao;
+  const aindaAtual = () => ROTA === tela && BRIEF?.id === id && pedido === ultimaLocalizacao && anterior === BRIEF.endereco;
   const status = $('#gps-status');
   if (!navigator.geolocation) { toast('Este aparelho não liberou o GPS', 'erro'); return; }
   if (status) status.textContent = 'Pegando sua localização…';
   navigator.geolocation.getCurrentPosition(async pos => {
+    if (!aindaAtual()) return;
     const { latitude, longitude } = pos.coords;
-    BRIEF.geo = { lat: latitude, lng: longitude };
     let endereco = '';
     try {
       const ctrl = new AbortController();
@@ -4177,12 +4329,15 @@ function usarLocalizacao() {
       if (!endereco && d && d.display_name) endereco = d.display_name;
     } catch {}
     if (!endereco) endereco = 'Lat ' + latitude.toFixed(6) + ', Long ' + longitude.toFixed(6) + ' (sem internet pro endereço, complete a mão)';
+    if (!aindaAtual()) return;
+    BRIEF.geo = { lat:latitude, lng:longitude };
     BRIEF.endereco = endereco;
     const campo = $('#c-endereco');
     if (campo) campo.value = endereco;
     if (status) status.textContent = 'Localização preenchida ✓';
     salvarRascunho(true);
   }, err => {
+    if (!aindaAtual()) return;
     if (status) status.textContent = '';
     toast('Não consegui a localização: ' + (err && err.message ? err.message : 'sem permissão'), 'erro');
   }, { enableHighAccuracy: true, timeout: 12000, maximumAge: 30000 });
@@ -4190,11 +4345,15 @@ function usarLocalizacao() {
 
 async function buscarOS(botao) {
   const numero = String(BRIEF.osNumero || '').trim();
+  const tela = ROTA, id = BRIEF.id, pedido = ++ultimaBuscaOS;
+  const aindaAtual = () => ROTA === tela && BRIEF?.id === id && pedido === ultimaBuscaOS &&
+    numero === String(BRIEF.osNumero || '').trim();
   const alvo = $('#os-resultado');
   if (!numero) { if (alvo) alvo.innerHTML = '<div class="aviso amarelo">Digite o número da O.S. primeiro, ou marque "Sem O.S. por enquanto".</div>'; return; }
   botao.disabled = true; botao.textContent = 'Buscando…';
   try {
     const res = await STORE.apiFn('mubisys', { action: 'buscarOS', numero });
+    if (!aindaAtual()) return;
     if (res && res.encontrado && res.os) {
       const os = res.os;
       if (!BRIEF.cliente && os.cliente) BRIEF.cliente = os.cliente;
@@ -4232,7 +4391,7 @@ async function buscarOS(botao) {
         );
       }
       BRIEF.osItensDe = numero;
-      salvarRascunho(true);
+      if (!salvarRascunho(true)) return;
       toast(itensOS.length
         ? 'O.S. encontrada ✓ ' + itensOS.length + ' item(ns) prontos pra trazer na etapa 4'
         : 'O.S. encontrada, dados preenchidos ✓', 'sucesso');
@@ -4245,6 +4404,7 @@ async function buscarOS(botao) {
       salvarRascunho();
     }
   } catch {
+    if (!aindaAtual()) return;
     if (alvo) alvo.innerHTML = '<div class="aviso amarelo">Sem conexão agora. Digite os dados manualmente, dá pra vincular a O.S. depois.</div>';
   } finally {
     botao.disabled = false; botao.textContent = 'Buscar';
@@ -4284,8 +4444,8 @@ function abrirConcluirVisita() {
     if (!nome) { toast('Informe quem concluiu a visita', 'erro'); return; }
     BRIEF.visitaConcluida = { por: nome, em: new Date().toISOString() };
     if (!BRIEF.quemMediu) BRIEF.quemMediu = nome;
+    if (!salvarRascunho(true)) return;
     m.remove();
-    salvarRascunho(true);
     renderApp();
     toast('Visita concluída ✓ Agora dá pra enviar pro design', 'sucesso');
   };
@@ -5110,7 +5270,7 @@ async function salvarFichas(alvo) {
   const selos = (cfg.tiposServico || []).filter(s => !apagados.includes(s));
   criados.forEach(n => { if (!selos.includes(n)) selos.push(n); });
   cfg.tiposServico = selos;
-  STORE.saveCFG(cfg, SESSAO.nome);
+  if (!STORE.saveCFG(cfg, SESSAO.nome)) return toast('Não foi possível salvar. As alterações permanecem nesta tela.', 'erro');
   _fichasSuja = false;
   toast('Fichas salvas ✓ (sincronizam pra equipe)', 'sucesso');
   adminFichas(alvo);
@@ -5354,7 +5514,7 @@ function adminArquivos(alvo) {
     if (!b) return;
     b.apagadoEm = null; b.apagadoPor = '';
     b.atualizadoEm = new Date().toISOString(); b.atualizadoPor = SESSAO.nome;
-    STORE.saveOS(JSON.parse(JSON.stringify(b)));
+    if (!STORE.saveOS(b)) return toast('Não foi possível restaurar este briefing.', 'erro');
     toast('Restaurado ✓', 'sucesso');
     renderApp();
   });
@@ -5363,8 +5523,8 @@ function adminArquivos(alvo) {
     if (!b) return;
     confirmar('Excluir DE VEZ', 'Briefing de <b>' + esc(b.cliente || 'sem nome') + '</b>: apaga registro e fotos do servidor e de todos os aparelhos. Não tem volta.', 'Continuar', () => {
       confirmar('Confirmação dupla', 'Última chance: excluir definitivamente?', 'Excluir de vez', () => {
-        STORE.deleteOS(b.id, SESSAO.nome);
-        toast('Excluído definitivamente');
+        if (!STORE.deleteOS(b.id, SESSAO.nome)) return toast('A exclusão não foi salva. O briefing continua na lixeira.', 'erro');
+        toast('Exclusão registrada. Aguarde a sincronização.');
         renderApp();
       }, true);
     }, true);
@@ -5568,7 +5728,7 @@ function adminConfig(alvo) {
     if (setores.length) cfg2.setoresProducao = setores;
     if (servicos.length) cfg2.tiposServico = servicos;
     cfg2.webhookUrl = $('#cf-webhook').value.trim();
-    STORE.saveCFG(cfg2, SESSAO.nome);
+    if (!STORE.saveCFG(cfg2, SESSAO.nome)) return toast('Não foi possível salvar. As alterações permanecem nesta tela.', 'erro');
     _configSuja = false;
     toast('Configurações salvas ✓ (sincronizam pra equipe)', 'sucesso');
     adminConfig(alvo); // redesenha com o que ficou salvo (antes a tela não refletia)

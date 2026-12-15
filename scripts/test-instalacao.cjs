@@ -67,7 +67,7 @@ test('divergência consulta só o cache antes de buscar o arquivo antigo',async(
   t.shell.forEach((url,i)=>{
     const pedido=t.lotes[0][i];
     assert.equal(pedido.integrity,t.mapa[url]);
-    assert.equal(pedido.cache,url.endsWith('store.js')?'reload':'force-cache');
+    assert.equal(pedido.cache,url.split('?')[0].endsWith('store.js')?'reload':'force-cache');
   });
 });
 

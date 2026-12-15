@@ -36,6 +36,7 @@ const STORE = (() => {
       tx.objectStore('fotos').put({ id, base64, mime: mime || 'image/jpeg' });
       tx.oncomplete = resolve;
       tx.onerror    = e => reject(e.target.error);
+      tx.onabort    = () => reject(tx.error || new Error('Gravação da foto interrompida.'));
     });
   }
 
@@ -56,6 +57,7 @@ const STORE = (() => {
       tx.objectStore('fotos').delete(id);
       tx.oncomplete = resolve;
       tx.onerror    = e => reject(e.target.error);
+      tx.onabort    = () => reject(tx.error || new Error('Remoção da foto interrompida.'));
     });
   }
 
@@ -85,6 +87,29 @@ const STORE = (() => {
     }
   }
 
+  // As chaves legadas são separadas. Se faltar espaço no segundo passo,
+  // restaurar os valores anteriores antes de devolver o controle ao editor.
+  // Não há await entre a captura, as escritas e a compensação.
+  function gravarConjunto(pares) {
+    const anteriores = [];
+    try {
+      for (const [key, valor] of pares) {
+        const antes = localStorage.getItem(key);
+        if (!lsSet(key, valor)) throw new Error('Gravação local recusada');
+        anteriores.push([key, antes]);
+      }
+      return true;
+    } catch {
+      for (const [key, antes] of anteriores.reverse()) {
+        try {
+          if (antes === null) localStorage.removeItem(key);
+          else localStorage.setItem(key, antes);
+        } catch { _notifyListeners('quota', null); }
+      }
+      return false;
+    }
+  }
+
   // ── CRUD de O.S (cache local) ─────────────────────────────────────────────
   // "OS" aqui é a entidade genérica do kit; neste app, cada registro é um briefing.
   function getAllOS() {
@@ -102,7 +127,7 @@ const STORE = (() => {
   // Salva (cria ou atualiza) uma O.S offline-first. Devolve false se NÃO
   // conseguiu gravar no aparelho (memória cheia) -- aí o chamador não deve
   // dizer que salvou.
-  function saveOS(os) {
+  function saveOS(os, { fotosRemovidas = [], fotosNovas = [] } = {}) {
     const all = getAllOS();
     const idx = all.findIndex(o => o.id === os.id);
     // Versão-base: o atualizadoEm que ESTE aparelho conhecia antes desta
@@ -111,16 +136,17 @@ const STORE = (() => {
     // edição alheia do último minuto era sobrescrita em silêncio (o teste por
     // "quem tem timestamp maior" nunca dispara nesse sentido).
     const base = idx >= 0 ? (all[idx].atualizadoEm || null) : null;
-    if (base) registrarStamp(os.id, base);
-    if (os.atualizadoEm) registrarStamp(os.id, os.atualizadoEm);
     if (idx >= 0) all[idx] = os;
     else all.push(os);
-    const ok = _setAllOS(all);
-    if (!ok) return false;        // sem gravar o cache, não faz sentido enfileirar
-    // Fila cheia (quota) = NÃO salvou de verdade: sem o item na fila o registro
-    // não está em pendingIds e o pull o varreria em ~3min. O false chega ao
-    // editor ("⚠ Não salvou") e o autosave de 600ms vira o retry natural.
-    if (!_enqueue({ action: 'upsert', os, baseAtualizadoEm: base })) return false;
+    let fila = filaComItem({ action: 'upsert', os, baseAtualizadoEm: base });
+    for (const fileId of fotosNovas) {
+      if (fileId) fila = filaComItem({ action:'putPhoto', mime:'image/jpeg', fileId }, fila);
+    }
+    for (const fileId of fotosRemovidas) {
+      if (fileId) fila = filaComItem({ action:'deletePhoto', fileId, osId:os.id }, fila);
+    }
+    if (!gravarConjunto([[K.OS, all], [K.FILA, fila]])) return false;
+    registrarStamps([[os.id, base], [os.id, os.atualizadoEm]]);
     // O dado JÁ está salvo local e na fila. O envio pro servidor é agrupado:
     // digitar um briefing dispara autosave a cada 600ms, e mandar o briefing
     // INTEIRO pra rede a cada tecla deixava o app pesado no celular. A fila
@@ -130,9 +156,10 @@ const STORE = (() => {
   }
 
   function deleteOS(id, quem) {
-    _setAllOS(getAllOS().filter(o => o.id !== id));
-    _enqueue({ action: 'delete', id, _quem: quem || '' });
+    const fila = filaComItem({ action:'delete', id, _quem:quem || '' });
+    if (!gravarConjunto([[K.OS, getAllOS().filter(o => o.id !== id)], [K.FILA, fila]])) return false;
     trySync();
+    return true;
   }
 
   // ── CFG ───────────────────────────────────────────────────────────────────
@@ -195,9 +222,10 @@ const STORE = (() => {
   }
 
   function saveCFG(cfg, quem) {
-    lsSet(K.CFG, cfg);
-    _enqueue({ action: 'setCfg', cfg, _quem: quem || '' });
+    const fila = filaComItem({ action:'setCfg', cfg, _quem:quem || '' });
+    if (!gravarConjunto([[K.CFG, cfg], [K.FILA, fila]])) return false;
     trySync();
+    return true;
   }
 
   // ── Fila offline ──────────────────────────────────────────────────────────
@@ -209,15 +237,20 @@ const STORE = (() => {
   // aplicou, a resposta se perdeu no sinal ruim/reload -- e a edição seguinte
   // "conflitava" com a própria escrita.)
   function _stampsVistos() { return lsGet(K.STAMPS, {}); }
-  function registrarStamp(id, stamp) {
-    if (!id || !stamp) return;
+  function registrarStamps(pares) {
+    if (!pares.length) return;
     const m = _stampsVistos();
-    const l = m[id] || [];
-    if (l.includes(stamp)) return;
-    l.push(stamp);
-    m[id] = l.slice(-20);
-    lsSet(K.STAMPS, m);
+    let mudou = false;
+    for (const [id, stamp] of pares) {
+      if (!id || !stamp) continue;
+      const l = Array.isArray(m[id]) ? m[id] : [];
+      if (l.includes(stamp)) continue;
+      m[id] = l.concat(stamp).slice(-20);
+      mudou = true;
+    }
+    if (mudou) lsSet(K.STAMPS, m);
   }
+  function registrarStamp(id, stamp) { registrarStamps([[id, stamp]]); }
   function stampVisto(id, stamp) {
     return !!(id && stamp && (_stampsVistos()[id] || []).includes(stamp));
   }
@@ -226,7 +259,7 @@ const STORE = (() => {
   // Quantos itens da fila já falharam várias vezes seguidas -- o chip usa isso
   // pra trocar "N pendente(s)" (parece saudável) por um aviso com erro.
   function filaComErro() {
-    return getQueue().filter(it => (_failCount.get(_sigFila(it)) || 0) >= 5).length;
+    return getQueue().filter(it => _semConfirmacao.has(_sigFila(it)) || (_failCount.get(_sigFila(it)) || 0) >= 5).length;
   }
   // Ids de briefings que ainda têm upsert na fila (não confirmados pelo servidor).
   function idsNaFila() {
@@ -239,8 +272,9 @@ const STORE = (() => {
   // fila. Quem chama precisa propagar (saveOS devolve false e o editor mostra
   // "não salvou"). Engolir isso fazia o app dizer "✓ Salvo" com o item fora da
   // fila -- e o pull apagava o briefing do aparelho 3 minutos depois.
-  function _enqueue(item) {
-    let q = getQueue();
+  function _enqueue(item) { return lsSet(K.FILA, filaComItem(item)); }
+
+  function filaComItem(item, q = getQueue()) {
     // Deduplica upserts da mesma O.S
     if (item.action === 'upsert') {
       const i = q.findIndex(x => x.action === 'upsert' && x.os.id === item.os.id);
@@ -251,7 +285,7 @@ const STORE = (() => {
         // e geraria falso conflito contra o próprio trabalho.
         if ('baseAtualizadoEm' in q[i]) item.baseAtualizadoEm = q[i].baseAtualizadoEm;
         q[i] = item;
-        return lsSet(K.FILA, q);
+        return q;
       }
     }
     // Quando deleta uma O.S, descarta upserts pendentes dela (não faz sentido
@@ -260,7 +294,7 @@ const STORE = (() => {
       q = q.filter(x => !(x.action === 'upsert' && x.os && x.os.id === item.id));
       // Se já existe um delete pra mesma id na fila, evita duplicar.
       if (q.some(x => x.action === 'delete' && x.id === item.id)) {
-        return lsSet(K.FILA, q);
+        return q;
       }
     }
     // Deletar uma foto descarta o upload pendente dela (senão o servidor
@@ -268,11 +302,11 @@ const STORE = (() => {
     if (item.action === 'deletePhoto') {
       q = q.filter(x => !(x.action === 'putPhoto' && x.fileId === item.fileId));
       if (q.some(x => x.action === 'deletePhoto' && x.fileId === item.fileId)) {
-        return lsSet(K.FILA, q);
+        return q;
       }
     }
     q.push(item);
-    return lsSet(K.FILA, q);
+    return q;
   }
 
   // Assinatura estável de um item da fila (independe da referência do objeto).
@@ -297,15 +331,17 @@ const STORE = (() => {
         // usuário salvou de novo durante o envio, a fila contém uma versão
         // mais nova — mantê-la para o próximo ciclo (senão a edição feita
         // durante o sync em voo se perderia sem aviso).
-        if (item.action === 'upsert' && x.os && item.os && x.os.atualizadoEm !== item.os.atualizadoEm) {
+        if (item.action === 'upsert' && JSON.stringify(x.os) !== JSON.stringify(item.os)) {
           return true;
         }
+        if (item.action === 'setCfg' && JSON.stringify(x.cfg) !== JSON.stringify(item.cfg)) return true;
         removido = true;
         return false;
       }
       return true;
     });
-    lsSet(K.FILA, q);
+    if (removido && !lsSet(K.FILA, q)) throw new Error('Não foi possível atualizar a fila neste aparelho.');
+    return removido;
   }
 
   // ── Chamada à API ─────────────────────────────────────────────────────────
@@ -347,6 +383,7 @@ const STORE = (() => {
   // ── Sync state ────────────────────────────────────────────────────────────
   let _syncing = false;
   let _pulling = false;   // evita pulls sobrepostos (boot + timer + botão manual)
+  let _erroLeitura = '';
 
   // Envio agrupado: o primeiro save dispara na hora (send/edição pontual sai
   // rápido); saves em rajada (digitação) coalescem numa tentativa só no fim da
@@ -371,6 +408,7 @@ const STORE = (() => {
   function onConflict(fn) { _conflictListeners.push(fn); }
 
   function _notifySync(status, pending) {
+    if (status === 'ok' && _erroLeitura) status = _erroLeitura;
     _syncListeners.forEach(fn => { try { fn(status, pending); } catch {} });
   }
 
@@ -391,11 +429,10 @@ const STORE = (() => {
   // _flagged: chaves de itens com conflito não-resolvido (pulamos no próximo
   // ciclo pra não travar a fila inteira atrás de um item esperando o usuário).
   const _flagged = new Set();
-  // Contagem de falhas por item (chave = _sigFila). Item que falha N vezes
-  // sai da fila pra não inchar o localStorage indefinidamente.
+  // Falhas acumuladas aumentam o intervalo de nova tentativa. Nunca dar baixa
+  // em trabalho não confirmado só porque o servidor recusou várias vezes.
   const _failCount = new Map();
-  const MAX_FAILS = 25;       // erro 4xx: o servidor recusou o item de vez
-  const MAX_FAILS_5XX = 50;   // erro 5xx: o servidor respondeu, mas quebrando -- teto maior
+  const _semConfirmacao = new Set();
   // Backoff por item: um item que acabou de falhar espera antes de retentar,
   // SEM sair da fila e SEM travar os itens de trás. Antes, a primeira falha
   // 5xx/timeout dava `break` no ciclo inteiro: o item envenenado virava a
@@ -405,12 +442,45 @@ const STORE = (() => {
   // Briefing a que um item da fila se refere (pra preservar a ordem relativa
   // upsert/delete do MESMO registro quando um deles é pulado).
   const _idDoItem = it =>
-    (it.action === 'upsert' && it.os && it.os.id) || (it.action === 'delete' && it.id) || '';
+    (it.action === 'upsert' && it.os && it.os.id) || (it.action === 'delete' && it.id) || it.osId || '';
 
-  async function trySync() {
+  function faltaConfirmacao(sig, mensagem) {
+    if (!_semConfirmacao.has(sig)) _notifyListeners('sem-confirmacao', mensagem);
+    _semConfirmacao.add(sig);
+    throw new Error(mensagem);
+  }
+
+  // Uma fila por origem. Duas abas podem voltar a ter rede ao mesmo tempo.
+  // O navegador libera o bloqueio inclusive se a aba que envia for fechada.
+  async function trySync({ agora = false } = {}) {
+    if (_syncing) return;
+    if (agora) _skipAte.clear();
+    if (!navigator.onLine || !navigator.locks?.request || !getQueue().length) return enviarFila();
+    let entrou = false;
+    try {
+      return await navigator.locks.request('impresilk-brief:sync', {ifAvailable:true}, lock => {
+        entrou = true;
+        if (lock) return enviarFila();
+        const n = getQueue().length;
+        _notifySync(n ? 'pending' : 'ok', n);
+        if (n) reagendarEnvio(4000);
+      });
+    } catch (erro) {
+      // Se a API não estiver disponível neste contexto, preservar o controle
+      // por aba. Nunca reenviar aqui uma chamada que já saiu para a rede.
+      if (entrou) throw erro;
+      return enviarFila();
+    }
+  }
+
+  async function enviarFila() {
     if (_syncing) return;
     const q = getQueue();
-    if (!q.length) { _flagged.clear(); _notifySync('ok', 0); return; }
+    if (!q.length) {
+      _flagged.clear(); _semConfirmacao.clear(); _skipAte.clear(); _failCount.clear();
+      _notifySync('ok', 0);
+      return;
+    }
     if (!navigator.onLine) { _notifySync('offline', q.length); return; }
 
     _syncing = true;
@@ -421,32 +491,52 @@ const STORE = (() => {
     // Registros com item pulado NESTE ciclo: os itens seguintes do mesmo
     // registro também esperam, senão um delete passaria na frente do upsert.
     const puladosIds = new Set();
-    for (const item of [...q]) {
+    // Os arquivos precedem os registros que apontam para eles. Uma imagem
+    // ausente não deve publicar uma visita aparentemente completa.
+    const fotos = q.filter(it => it.action === 'putPhoto');
+    const pendentes = new Set(fotos.map(it => it.fileId));
+    for (const item of [...fotos, ...q.filter(it => it.action !== 'putPhoto')]) {
       const sig = _sigFila(item);
       const rid = _idDoItem(item);
       // Pula itens em conflito até o usuário resolver.
       if (_flagged.has(sig)) { if (rid) puladosIds.add(rid); continue; }
       if (rid && puladosIds.has(rid)) continue;
+      if (item.action === 'upsert' && pendentes.size &&
+          idsDasFotos(item.os).some(id => pendentes.has(id))) {
+        puladosIds.add(rid);
+        continue;
+      }
+      if (item.action === 'deletePhoto' && rid && idsNaFila().has(rid)) continue;
       // Item em backoff (falhou há pouco): espera a vez dele, segue pros outros.
       if ((_skipAte.get(sig) || 0) > Date.now()) { if (rid) puladosIds.add(rid); continue; }
       try {
         if (item.action === 'putPhoto') {
           let base64 = item.base64;
           if (!base64) { const f = await getFoto(item.fileId); base64 = f && f.base64; }
-          if (!base64) { _removeFromQueue(item); _failCount.delete(sig); continue; }
+          if (!base64) faltaConfirmacao(sig, 'Foto pendente ausente neste aparelho. Reanexe o arquivo antes de enviar.');
           // Timeout proporcional ao tamanho: 500 KB em sinal fraco não completa
           // em 15s nunca -- abortava, retentava o MESMO item e queimava rádio.
           const tFoto = Math.min(120000, 15000 + Math.round(base64.length / 10));
           const res = await apiFn('os', { action: 'putPhoto', base64, mime: item.mime, fileId: item.fileId }, tFoto);
-          if (res && res.fileId) { _removeFromQueue(item); _failCount.delete(sig); }
+          if (!res || res.fileId !== item.fileId) faltaConfirmacao(sig, 'O servidor não confirmou a foto correta. O envio continua pendente.');
+          _removeFromQueue(item);
+          pendentes.delete(item.fileId);
         } else {
           const res = await api(item);
           if (res && res.conflito) {
+            if (item.action !== 'upsert' || !res.servidor || res.servidor.id !== item.os?.id) {
+              faltaConfirmacao(sig, 'Não foi possível identificar a versão em conflito. Alteração preservada.');
+            }
+            puladosIds.add(rid);
+            // A versão em trânsito já foi substituída? A tentativa seguinte
+            // usa o texto atual, inclusive se a chamada antiga era um import.
+            const atual = getQueue().find(x => _sigFila(x) === sig);
+            if (!atual || JSON.stringify(atual.os) !== JSON.stringify(item.os)) continue;
             // Item de restauração de backup: o servidor tem versão mais nova
             // -> servidor vence, sem modal (um arquivo antigo não pode
             // reverter o que a equipe fez desde então).
             if (item.origem === 'import') {
-              aceitarServidor(res.servidor);
+              if (!aceitarServidor(res.servidor)) faltaConfirmacao(sig, 'Não foi possível guardar a versão do servidor.');
               servidorVenceu++;
               continue;
             }
@@ -464,9 +554,11 @@ const STORE = (() => {
             _notifyConflict(item.os, res.servidor);
             continue;                          // segue para o próximo item
           }
-          _removeFromQueue(item);
-          _failCount.delete(sig);
-          if (item.action === 'upsert' && res && res.os) {
+          if (res?.ok !== true || (item.action === 'upsert' && (!res.os || res.os.id !== item.os?.id ||
+              (item.os.atualizadoEm && !res.os.atualizadoEm)))) {
+            faltaConfirmacao(sig, 'O servidor não confirmou a alteração. O envio continua pendente.');
+          }
+          if (item.action === 'upsert') {
             const all = getAllOS();
             const idx = all.findIndex(o => o.id === res.os.id);
             if (idx >= 0) {
@@ -483,8 +575,9 @@ const STORE = (() => {
               if (all[idx].atualizadoEm === item.os.atualizadoEm) {
                 all[idx].atualizadoEm = res.os.atualizadoEm;
               }
-              _setAllOS(all);
+              if (!_setAllOS(all)) faltaConfirmacao(sig, 'A confirmação chegou, mas não coube neste aparelho. Alteração preservada na fila.');
             }
+            _removeFromQueue(item);
             registrarStamp(res.os.id, res.os.atualizadoEm);
             // Se sobrou um upsert mais novo na fila (edição feita durante o
             // envio), a base dele passa a ser a versão que o servidor acabou
@@ -495,48 +588,26 @@ const STORE = (() => {
               q2[qi].baseAtualizadoEm = res.os.atualizadoEm || null;
               lsSet(K.FILA, q2);
             }
+          } else if (_removeFromQueue(item) && item.action === 'deletePhoto') {
+            // A versão anterior ainda pode ser necessária em caso de conflito.
+            // Só retirar a cópia do aparelho após o servidor confirmar.
+            delFoto(item.fileId).catch(() => {});
           }
         }
         consecutiveNetFails = 0;
+        _semConfirmacao.delete(sig);
+        _failCount.delete(sig);
         _skipAte.delete(sig);
       } catch (e) {
-        // Três classes de falha:
-        //   HTTP 4xx  -> o servidor RECUSOU o item: conta rápido (25) e descarta.
-        //   HTTP 5xx  -> o servidor respondeu quebrando: pode ser permanente
-        //                (Storage recusando a foto toda vez) -- conta devagar (50)
-        //                e TAMBÉM descarta, senão a válvula nunca alcança.
-        //   sem HTTP  -> timeout/abort/queda: indistinguível de sinal ruim, NUNCA
-        //                descarta (descartar aqui perderia trabalho de verdade).
-        // Em todas: backoff só no item, o resto da fila continua subindo.
-        const msg = (e && e.message) || '';
-        const e5xx = /^HTTP 5\d\d/.test(msg);
-        const conexao = !msg.startsWith('HTTP ');
+        const msg = e?.message || '';
         const n = (_failCount.get(sig) || 0) + 1;
-        if (!conexao) _failCount.set(sig, n);
-        const teto = e5xx ? MAX_FAILS_5XX : MAX_FAILS;
-        if (!conexao && n >= teto) {
-          console.warn('[store] descartando item após', n, 'falhas:', sig, msg);
-          _removeFromQueue(item);
-          _failCount.delete(sig);
-          _skipAte.delete(sig);
-          // Não some em silêncio: marca o PRÓPRIO briefing como "não subiu",
-          // pra a lista poder mostrar isso em vez de ele parecer sincronizado.
-          if (item.action === 'upsert' && item.os && item.os.id) {
-            const all = getAllOS();
-            const idx = all.findIndex(o => o.id === item.os.id);
-            if (idx >= 0) { all[idx]._syncFalhou = true; all[idx]._syncMotivo = msg; _setAllOS(all); }
-          }
-          _notifyListeners('item-descartado', { item, motivo: msg });
-        } else {
-          // Backoff exponencial por item: 8s -> 16s -> ... -> 2min.
-          _skipAte.set(sig, Date.now() + Math.min(120000, 8000 * Math.pow(2, Math.min(n - 1, 4))));
-          if (rid) puladosIds.add(rid);
-          if (conexao || e5xx) {
-            consecutiveNetFails++;
-            // DOIS itens diferentes falhando em sequência = rede fora de
-            // verdade: aí parar o ciclo inteiro é o comportamento certo.
-            if (consecutiveNetFails >= 2) break;
-          }
+        _failCount.set(sig, n);
+        // 8s, 16s, ... até 2min. Uma indisponibilidade longa não é
+        // confirmação de envio, nem motivo para excluir o trabalho da fila.
+        _skipAte.set(sig, Date.now() + Math.min(120000, 8000 * Math.pow(2, Math.min(n - 1, 4))));
+        if (rid) puladosIds.add(rid);
+        if (!_semConfirmacao.has(sig) && !msg.startsWith('HTTP 4')) {
+          if (++consecutiveNetFails >= 2) break;
         }
       }
     }
@@ -549,12 +620,26 @@ const STORE = (() => {
     _notifySync(remaining.length ? (navigator.onLine ? 'pending' : 'offline') : 'ok', remaining.length);
     // Sobrou item na fila (entrou durante o envio, ou falhou por rede)? Re-agenda
     // em vez de esperar o próximo gatilho -- podia demorar até 60s pra tentar.
-    if (remaining.length && navigator.onLine && !_reagendou) {
-      _reagendou = true;
-      setTimeout(() => { _reagendou = false; trySync(); }, 4000);
+    if (remaining.length && navigator.onLine) {
+      let proximo = Infinity;
+      for (const it of remaining) {
+        const sig = _sigFila(it);
+        if (_flagged.has(sig)) continue;
+        if (it.action === 'deletePhoto' && puladosIds.has(it.osId)) continue;
+        if (it.action === 'upsert' && pendentes.size && idsDasFotos(it.os).some(id => pendentes.has(id))) continue;
+        proximo = Math.min(proximo, _skipAte.get(sig) || 0);
+      }
+      if (Number.isFinite(proximo)) reagendarEnvio(Math.max(4000, proximo - Date.now()));
     }
   }
-  let _reagendou = false;
+  let proximoEnvio = null;
+  function reagendarEnvio(espera) {
+    const quando = Date.now() + espera;
+    if (proximoEnvio && proximoEnvio.quando <= quando) return;
+    if (proximoEnvio) clearTimeout(proximoEnvio.timer);
+    const timer = setTimeout(() => { proximoEnvio = null; trySync(); }, espera);
+    proximoEnvio = {timer, quando};
+  }
 
   // ── pull: busca lista do servidor e mescla ────────────────────────────────
   async function pull(onRefresh) {
@@ -567,65 +652,56 @@ const STORE = (() => {
     if (_pulling) return { pulou: true };
     _pulling = true;
     try {
-      const local = getAllOS();
-      const byId = new Map(local.map(o => [o.id, o]));
-      let changed = false;
-
-      // Deletes pendentes na fila: a O.S ainda existe no servidor, mas foi
-      // excluída aqui — sem este filtro o pull a "ressuscitava" na lista.
-      const pendingDeletes = new Set(
-        getQueue().filter(x => x.action === 'delete').map(x => x.id)
-      );
-
+      // Reter as referências iniciais para não reintroduzir exclusões
+      // confirmadas ou apagar edições feitas enquanto se baixa a lista.
+      const iniciais = new Set(getAllOS().map(o => o.id));
+      const bloqueados = new Set(getQueue().map(_idDoItem));
+      const remotos = new Map();
       // O endpoint "list" é paginado (cada resposta tem tamanho limitado).
       // Preferimos paginação por CHAVE ("after"/"nextAfter"), estável quando O.S
       // são criadas/apagadas entre páginas; "nextOffset" fica como alternativa.
-      const remoteIds = new Set();
       let offset = 0;
       let after = null;
+      const cursores = new Set();
       let guard = 0; // trava de segurança contra loop infinito
       while (true) {
         const res = await api(after != null ? { action: 'list', after } : { action: 'list', offset });
-        if (!Array.isArray(res.os)) return;
+        if (!Array.isArray(res.os)) throw new Error('Listagem incompleta.');
 
         for (const remote of res.os) {
-          if (!remote || !remote.id) continue;
-          if (pendingDeletes.has(remote.id)) continue;
-          remoteIds.add(remote.id);
-          const localOS = byId.get(remote.id);
-          if (!localOS) {
-            local.push(remote);
-            byId.set(remote.id, remote);
-            changed = true;
-          } else {
-            const tsRemote = remote.atualizadoEm ? new Date(remote.atualizadoEm).getTime() : 0;
-            const tsLocal  = localOS.atualizadoEm ? new Date(localOS.atualizadoEm).getTime() : 0;
-            if (tsRemote > tsLocal) {
-              Object.assign(localOS, remote);
-              registrarStamp(remote.id, remote.atualizadoEm);
-              changed = true;
-            }
-          }
+          if (!remote?.id) throw new Error('Registro remoto incompleto.');
+          remotos.set(remote.id, remote);
         }
 
-        if (res.nextAfter != null) after = res.nextAfter;
-        else if (res.nextOffset != null) offset = res.nextOffset;
-        else break;
+        if (res.nextAfter != null) {
+          if (cursores.has(res.nextAfter)) throw new Error('Página repetida.');
+          cursores.add(res.nextAfter);
+          after = res.nextAfter;
+        } else if (res.nextOffset != null) {
+          if (res.nextOffset <= offset) throw new Error('Página repetida.');
+          after = null;
+          offset = res.nextOffset;
+        } else {
+          // A última página é que informa o total mais recente. Um retorno
+          // truncado não autoriza apagar os registros ausentes do aparelho.
+          if (Number.isInteger(res.total) && remotos.size < res.total) throw new Error('Listagem incompleta.');
+          break;
+        }
         if (++guard > 1000) {
           // Atingiu o teto de segurança (>150k O.S). Avisa em vez de truncar silenciosamente.
           console.warn('[store] pull abortado: mais de 1000 páginas. Lista pode estar truncada.');
           _notifyListeners('pull-truncado', { paginas: guard });
-          break;
+          throw new Error('Listagem acima do limite de páginas.');
         }
       }
 
-      // Após varrer TODAS as páginas: remove do local as O.S que sumiram do
-      // servidor (foram apagadas em outro aparelho ou via limpeza administrativa),
-      // mas preserva as que ainda estão na fila aguardando envio (criadas offline).
       const queue = getQueue();
-      const pendingIds = new Set(
-        queue.filter(q => q.action === 'upsert' && q.os && q.os.id).map(q => q.os.id)
-      );
+      for (const item of queue) bloqueados.add(_idDoItem(item));
+      // A referência atual é lida DEPOIS da última espera. Assim a mesma
+      // gravação contempla uma edição iniciada em outra aba durante o pull.
+      const local = [];
+      const versoes = [];
+      let changed = false;
       // Carência de consistência eventual: a LISTAGEM do Blobs demora ~1 min para
       // refletir um registro recém-gravado (o get por chave é imediato). Sem esta
       // folga, um brief criado e já sincronizado (fora da fila) sumiria da tela do
@@ -638,56 +714,52 @@ const STORE = (() => {
         const t = o.atualizadoEm || o.criadoEm;
         return t && (agoraMs - new Date(t).getTime()) < GRACA_MS;
       };
-      // _syncFalhou também protege: o briefing descartado da fila após MAX_FAILS
-      // não está no servidor (nunca subiu) nem na fila (foi descartado) e já
-      // passou da carência — sem esta guarda, o pull o apagava do aparelho antes
-      // de o vendedor tocar em "NÃO SUBIU" pra reenviar. Ele nunca subiu, logo
-      // não existe no servidor: a proteção não ressuscita nada apagado de verdade.
-      const sobreviventes = local.filter(o => remoteIds.has(o.id) || pendingIds.has(o.id) || recente(o) || o._syncFalhou);
-      if (sobreviventes.length !== local.length) {
+      for (const atual of getAllOS()) {
+        const remote = remotos.get(atual.id);
+        remotos.delete(atual.id);
+        if (bloqueados.has(atual.id) || atual._syncFalhou || !iniciais.has(atual.id)) {
+          local.push(atual);
+        } else if (remote) {
+          const tsRemote = Date.parse(remote.atualizadoEm) || 0;
+          const tsLocal = Date.parse(atual.atualizadoEm) || 0;
+          if (tsRemote > tsLocal) {
+            local.push({ ...atual, ...remote, numeroBrief:remote.numeroBrief || atual.numeroBrief });
+            versoes.push([remote.id, remote.atualizadoEm]);
+            changed = true;
+          } else {
+            local.push(atual);
+          }
+        } else if (recente(atual)) {
+          local.push(atual);
+        } else {
+          changed = true;
+        }
+      }
+      for (const [id, remote] of remotos) {
+        if (bloqueados.has(id) || iniciais.has(id)) continue;
+        local.push(remote);
         changed = true;
-        local.length = 0;
-        for (const o of sobreviventes) local.push(o);
       }
 
       if (changed) {
-        // RE-MESCLA antes de gravar. O pull lê o cache no início e só grava no
-        // fim, com vários awaits no meio -- se o trySync gravou nesse intervalo
-        // (ex.: o numeroBrief que o servidor acabou de atribuir), escrever o
-        // snapshot antigo apagava aquilo PRA SEMPRE (o pull seguinte via os
-        // timestamps iguais e não recopiava).
-        const atual = getAllOS();
-        if (atual.length) {
-          const porId = new Map(local.map(o => [o.id, o]));
-          atual.forEach(o => {
-            const noPull = porId.get(o.id);
-            // Briefing criado DURANTE o pull: sem esta linha, gravar o retrato
-            // o apagaria do cache até o próximo ciclo.
-            if (!noPull) { local.push(o); return; }
-            // Edição local mais nova que o retrato do pull GANHA inteira --
-            // era a medição digitada durante o pull que sumia da tela.
-            const tsA = o.atualizadoEm ? new Date(o.atualizadoEm).getTime() : 0;
-            const tsP = noPull.atualizadoEm ? new Date(noPull.atualizadoEm).getTime() : 0;
-            if (tsA > tsP) { Object.assign(noPull, o); return; }
-            // Campos que o SERVIDOR atribui e o pull pode não ter visto ainda
-            // (o trySync não mexe no atualizadoEm quando houve edição local).
-            if (o.numeroBrief && !noPull.numeroBrief) noPull.numeroBrief = o.numeroBrief;
-            // Marca de falha de envio é estado local: não deixa o pull limpar.
-            if (o._syncFalhou && !noPull._syncFalhou) { noPull._syncFalhou = true; noPull._syncMotivo = o._syncMotivo; }
-          });
+        if (!_setAllOS(local)) {
+          _erroLeitura = 'armazenamento';
+          _notifySync('armazenamento', queue.length);
+          return { updated:false, falhaLocal:true };
         }
-        _setAllOS(local);
+        registrarStamps(versoes);
         lsSet(K.LASTSYNC, new Date().toISOString());
         if (typeof onRefresh === 'function') onRefresh();
       }
-
+      _erroLeitura = '';
       const q = getQueue();
       _notifySync(q.length ? 'pending' : 'ok', q.length);
       return { updated: changed };
     } catch {
       // Falhou o pull: se o aparelho ESTÁ na internet, quem caiu foi o servidor.
       // Dizer "Offline" mandava o vendedor procurar sinal que já existia.
-      _notifySync(navigator.onLine ? 'servidor' : 'offline', getQueue().length);
+      _erroLeitura = navigator.onLine ? 'servidor' : '';
+      _notifySync(_erroLeitura || 'offline', getQueue().length);
     } finally {
       _pulling = false;
     }
@@ -707,9 +779,10 @@ const STORE = (() => {
     if (getQueue().some(x => x.action === 'setCfg')) return true;
     try {
       const res = await api({ action: 'getCfg' });
+      if (getQueue().some(x => x.action === 'setCfg')) return true;
       if (res.cfg && Object.keys(res.cfg).length) {
         const merged = Object.assign(getCFG(), res.cfg);
-        lsSet(K.CFG, merged);
+        return lsSet(K.CFG, merged);
       }
       return true;
     } catch { return false; }
@@ -741,7 +814,7 @@ const STORE = (() => {
     });
   }
 
-  async function pushPhoto(file) {
+  async function pushPhoto(file, { aguardarVisita = false } = {}) {
     const base64 = await compressImage(file);
     if (!base64) return null;
     const mime   = 'image/jpeg';
@@ -749,11 +822,17 @@ const STORE = (() => {
 
     // Salva local (IndexedDB)
     await putFoto(fileId, base64, mime);
+    // No editor a confirmação de que a visita ainda é a mesma vem após a
+    // compressão. A foto será enfileirada junto com a gravação dessa visita.
+    if (aguardarVisita) return fileId;
 
     // NUNCA espera a rede: o "tento mandar agora" custava até 17s de slot
     // congelado por foto no sinal lento da rua (medido). A fila faz o MESMO
     // upload em segundo plano; a foto aparece na tela na hora.
-    _enqueue({ action: 'putPhoto', mime, fileId });
+    if (!_enqueue({ action:'putPhoto', mime, fileId })) {
+      await delFoto(fileId).catch(() => {});
+      return null;
+    }
     agendarSync();
     return fileId;
   }
@@ -765,15 +844,20 @@ const STORE = (() => {
     if (!base64) return null;
     const fileId = idSugerido || ('foto_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8));
     const tipo = mime || 'image/jpeg';
+    const anterior = idSugerido ? await getFoto(fileId) : null;
     await putFoto(fileId, base64, tipo);
     if (navigator.onLine) {
       try {
         const res = await api({ action: 'putPhoto', base64, mime: tipo, fileId });
-        if (res && res.fileId) return fileId;
+        if (res?.fileId === fileId) return fileId;
       } catch {}
     }
-    _enqueue({ action: 'putPhoto', mime: tipo, fileId });
-    trySync();
+    if (!_enqueue({ action:'putPhoto', mime:tipo, fileId })) {
+      if (anterior) await putFoto(fileId, anterior.base64, anterior.mime);
+      else await delFoto(fileId).catch(() => {});
+      return null;
+    }
+    agendarSync();
     return fileId;
   }
 
@@ -781,10 +865,17 @@ const STORE = (() => {
   // delFoto sozinho só apagava do IndexedDB — o blob ficava para sempre no
   // servidor e nos outros aparelhos.
   function delFotoSync(fileId) {
-    if (!fileId) return;
-    delFoto(fileId);
-    _enqueue({ action: 'deletePhoto', fileId });
+    if (!fileId || !_enqueue({ action:'deletePhoto', fileId })) return false;
     trySync();
+    return true;
+  }
+
+  function idsDasFotos(os) {
+    const ids = [];
+    for (const item of os.itens || []) for (const f of item.fotos || []) if (f?.id) ids.push(f.id);
+    for (const c of os.croquis || []) if (c?.id) ids.push(c.id);
+    for (const v of os.pranchas || []) for (const p of v.itens || []) if (p?.imagemId) ids.push(p.imagemId);
+    return ids;
   }
 
   async function pullPhoto(fileId) {
@@ -816,34 +907,42 @@ const STORE = (() => {
   // ── Resolver conflito manualmente ─────────────────────────────────────────
   // Sobrescreve O.S local com versão do servidor
   function aceitarServidor(remoteOS) {
-    if (remoteOS && remoteOS.id && remoteOS.atualizadoEm) registrarStamp(remoteOS.id, remoteOS.atualizadoEm);
     const all = getAllOS();
     const idx = all.findIndex(o => o.id === remoteOS.id);
     if (idx >= 0) all[idx] = remoteOS; else all.push(remoteOS);
-    _setAllOS(all);
-    // Remove item da fila para esta O.S e libera a flag de conflito.
-    const q = getQueue().filter(x => !(x.action === 'upsert' && x.os.id === remoteOS.id));
-    lsSet(K.FILA, q);
+    const q = getQueue().filter(x => !(x.action === 'upsert' && x.os.id === remoteOS.id) &&
+      !(x.action === 'deletePhoto' && x.osId === remoteOS.id));
+    if (!gravarConjunto([[K.OS, all], [K.FILA, q]])) return false;
+    registrarStamp(remoteOS.id, remoteOS.atualizadoEm);
     _flagged.delete('upsert:' + remoteOS.id);
+    return true;
   }
 
   // Força sobrescrita: grava o local e re-enfileira
   function sobrescreverServidor(localOS) {
     // Atualiza timestamp para ser mais novo
     localOS.atualizadoEm = new Date().toISOString();
-    _flagged.delete('upsert:' + localOS.id);
-    saveOS(localOS);
+    if (!saveOS(localOS)) return false;
     // "Manter a minha" é sobrescrita DELIBERADA: tira a versão-base do item
     // pra o servidor não devolver o mesmo conflito de novo (sem base ele cai
     // no critério antigo de timestamp, que o carimbo acima satisfaz).
     const q = getQueue();
     const i = q.findIndex(x => x.action === 'upsert' && x.os && x.os.id === localOS.id);
-    if (i >= 0) { delete q[i].baseAtualizadoEm; lsSet(K.FILA, q); }
+    if (i < 0) return false;
+    delete q[i].baseAtualizadoEm;
+    if (!lsSet(K.FILA, q)) return false;
+    _flagged.delete('upsert:' + localOS.id);
+    return true;
   }
 
   // ── Reconexão automática ───────────────────────────────────────────────────
-  window.addEventListener('online',  () => { trySync(); });
+  window.addEventListener('online',  () => { trySync({agora:true}); });
   window.addEventListener('offline', () => { _notifySync('offline', getQueue().length); });
+  window.addEventListener('storage', evento => {
+    if (evento.key !== K.FILA || _syncing) return;
+    const n = getQueue().length;
+    _notifySync(!navigator.onLine ? 'offline' : n ? 'pending' : 'ok', n);
+  });
 
   // ── Backup ────────────────────────────────────────────────────────────────
   function exportarBackup() {
@@ -858,9 +957,12 @@ const STORE = (() => {
   async function importarBackup(data) {
     if (!data || !Array.isArray(data.os)) throw new Error('Arquivo inválido');
     const regs = data.os.filter(o => o && o.id);
-    const ok = _setAllOS(data.os);
-    if (!ok) throw new Error('Não coube no armazenamento do aparelho');
-    if (data.cfg) lsSet(K.CFG, data.cfg);
+    if (regs.length !== data.os.length || new Set(regs.map(o => o.id)).size !== regs.length) {
+      throw new Error('Há visitas sem identificação ou com identificação repetida. Confira o arquivo.');
+    }
+    const anterior = localStorage.getItem(K.FILA);
+    const cache = localStorage.getItem(K.OS);
+    const config = localStorage.getItem(K.CFG);
     // A fila antiga referencia IDs que podem ter sumido no arquivo -- zera.
     // MAS os putPhoto são autossuficientes (base64 no IndexedDB, que o import
     // não toca) e continuam valendo: preservá-los.
@@ -872,31 +974,29 @@ const STORE = (() => {
     // conflito se resolve sozinho a favor do servidor -- restauração não pode
     // reverter o trabalho da equipe nem abrir um modal por briefing.
     const fila = fotosPendentes.concat(regs.map(os => ({ action: 'upsert', os, origem: 'import' })));
-    if (!lsSet(K.FILA, fila)) {
-      lsSet(K.FILA, fotosPendentes);
-      throw new Error('Backup grande demais pra este aparelho — importe num computador');
-    }
-    _flagged.clear();
-    _failCount.clear();
-    _skipAte.clear();
     // O arquivo NÃO contém fotos. As que existirem NESTE aparelho (IndexedDB)
     // sobem junto -- putPhoto no servidor é upsert de arquivo, re-enviar o que
     // já existe é inofensivo -- cobrindo a restauração pós-perda do servidor.
     const naFila = new Set(fotosPendentes.map(x => x.fileId));
-    const ids = [];
-    for (const os of regs) {
-      (os.itens || []).forEach(it => (it.fotos || []).forEach(f => { if (f && f.id) ids.push(f.id); }));
-      (os.croquis || []).forEach(c => { if (c && c.id) ids.push(c.id); });
-      (os.pranchas || []).forEach(v => (v.itens || []).forEach(p => { if (p && p.imagemId) ids.push(p.imagemId); }));
-    }
+    const ids = regs.flatMap(idsDasFotos);
     for (const fid of ids) {
       if (naFila.has(fid)) continue;
       naFila.add(fid);
       try {
         const f = await getFoto(fid);
-        if (f && f.base64) _enqueue({ action: 'putPhoto', fileId: fid, mime: f.mime });
+        if (f?.base64) fila.push({ action:'putPhoto', fileId:fid, mime:f.mime });
       } catch { /* sem a foto local não há o que subir */ }
     }
+    if (anterior !== localStorage.getItem(K.FILA) || cache !== localStorage.getItem(K.OS) ||
+        config !== localStorage.getItem(K.CFG)) throw new Error('Houve uma alteração durante a leitura. Confira a fila e tente novamente.');
+    const pares = [[K.OS, regs]];
+    if (data.cfg) pares.push([K.CFG, data.cfg]);
+    pares.push([K.FILA, fila]);
+    if (!gravarConjunto(pares)) throw new Error('O backup não coube. As alterações anteriores foram preservadas.');
+    _flagged.clear();
+    _failCount.clear();
+    _semConfirmacao.clear();
+    _skipAte.clear();
     agendarSync();
   }
 

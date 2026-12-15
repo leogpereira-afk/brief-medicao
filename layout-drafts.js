@@ -19,12 +19,32 @@ const LAYOUT_DRAFTS = (() => {
       r.onsuccess = () => resolve(r.result || null); r.onerror = () => reject(r.error);
     });
   }
-  async function write(key, value) {
+  async function write(key, value, expectedRevision) {
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) throw new Error('Revisão ausente.');
     const d = await open();
     return new Promise((resolve, reject) => {
+      // A leitura e a gravação usam A MESMA transação exclusiva. Duas abas
+      // com a mesma revisão não podem ambas anunciar que salvaram.
       const tx = d.transaction('drafts', 'readwrite');
-      tx.objectStore('drafts').put(value, key);
-      tx.oncomplete = () => resolve(); tx.onerror = tx.onabort = () => reject(tx.error);
+      const store = tx.objectStore('drafts');
+      const atual = store.get(key);
+      const revision = expectedRevision + 1;
+      let falha;
+      atual.onsuccess = () => {
+        try {
+          if ((atual.result?.revision ?? 0) !== expectedRevision) {
+            const erro = new Error('O rascunho mudou em outra aba.');
+            erro.name = 'ConflitoRascunho';
+            throw erro;
+          }
+          store.put({...value, revision}, key);
+        } catch (erro) {
+          falha = erro;
+          tx.abort();
+        }
+      };
+      tx.oncomplete = () => resolve(revision);
+      tx.onerror = tx.onabort = () => reject(falha || tx.error || new Error('Gravação interrompida.'));
     });
   }
   return { read, write };
