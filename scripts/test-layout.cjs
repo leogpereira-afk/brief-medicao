@@ -36,5 +36,5 @@ const destinoAntes = legacyLocation.redirect;
 vm.runInContext("var AUTH={temCracha:()=>false,cracha:()=>''};ACESSO_PAINEL='painel';var html='';renderAcessoPainel({set innerHTML(v){html=v},get innerHTML(){return html}})",brief);
 assert.equal(legacyLocation.redirect, destinoAntes);
 assert.ok(!source.includes('id="validar-acesso"'));
-assert.match(source, /EntradaGoogle\.entrarSistema\('brief', CHAVE_CRACHA\)/);
+assert.match(source, /EntradaGoogle\.entrarSistema\('brief', CHAVE_CRACHA, controle\.signal\)/);
 console.log('Entrada sem sessão: fica no Brief, com Google, e sem o botão de validar.');

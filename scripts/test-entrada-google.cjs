@@ -107,6 +107,45 @@ function carregar(opts) {
   assert.equal(silencio.motivo, 'silencio');
   assert.equal(pulou.box._map.has('app_sync_cracha'), false);
 
+  // A tela de login reutiliza o client id consultado durante a entrada automática.
+  assert.equal(await pulou.EntradaGoogle.clientId(), 'abc.apps.googleusercontent.com');
+  assert.equal(pulou.fetches(), 1);
+
+  // A senha tem prioridade mesmo quando já há uma troca de token em voo.
+  for (const fase of ['configGoogle', 'prompt', 'entrarGoogle']) {
+    let liberar, avisar;
+    const esperando = new Promise(resolve => { avisar = resolve; });
+    const atrasada = new Promise(resolve => { liberar = resolve; });
+    const id = {
+      initialize(opcoes) { this.opcoes = opcoes; },
+      prompt() {
+        const responder = () => this.opcoes.callback({ credential: 'atrasada' });
+        if (fase === 'prompt') { avisar(); atrasada.then(responder); }
+        else responder();
+      },
+      cancel() { this.cancelou = true; },
+    };
+    const teste = carregar({
+      google: { accounts: { id } },
+      fetch: async (_, init) => {
+        const { action } = JSON.parse(init.body);
+        if (action === fase) { avisar(); await atrasada; }
+        return { ok: true, json: async () => action === 'configGoogle'
+          ? { clientId: 'abc.apps.googleusercontent.com' }
+          : { crachas: { brief: { token: 'atrasado' } } } };
+      },
+    });
+    const controle = new AbortController();
+    const tentativa = teste.EntradaGoogle.entrarSistema('brief', 'app_sync_cracha', controle.signal);
+    await esperando;
+    controle.abort();
+    teste.box.setItem('app_sync_cracha', 'senha');
+    liberar();
+    assert.equal((await tentativa).motivo, 'cancelado');
+    assert.equal(teste.box.getItem('app_sync_cracha'), 'senha');
+    if (fase === 'prompt') assert.equal(id.cancelou, true);
+    assert.equal(teste.fetches(), fase === 'entrarGoogle' ? 2 : 1);
+  }
   const recusa = carregar({
     google: { accounts: { id: {
       initialize(opts) { this.opts = opts; },
@@ -133,7 +172,8 @@ function carregar(opts) {
   assert.equal(gis.desligou, true);
 
   assert.match(snippet, /8000/);
-  assert.match(app, /EntradaGoogle\.entrarSistema\('brief', CHAVE_CRACHA\)/);
+  assert.match(app, /EntradaGoogle\.entrarSistema\('brief', CHAVE_CRACHA, controle\.signal\)/);
+  assert.match(app, /id="lg-usar-senha"/);
   assert.equal(app.match(/sairDoGoogle\(\);/g).length, 4);
   assert.match(app, /Não tem Google\? Entrar com usuário e senha/);
   assert.match(app, /aria-expanded/);

@@ -318,6 +318,7 @@ let ACESSO_PAINEL = 'verificando';
 let ROTA = { nome: 'lista' };
 // Enquanto o Google tenta a sessão em silêncio, a tela fica em "Entrando…".
 let ENTRADA_EM_CURSO = false;
+let escolherSenha = null;
 let SENHA_ABERTA = false;
 let AVISO_ENTRADA = { texto: '', abrirSenha: false, semBotao: false };
 let servicosDeSessaoLigados = false;
@@ -524,14 +525,6 @@ function googleSemAuto() {
 function sairDoGoogle() {
   try { if (typeof EntradaGoogle !== 'undefined') EntradaGoogle.aoSair(); } catch (e) {}
 }
-function comTeto(p, ms) {
-  return new Promise(resolve => {
-    let terminou = false;
-    const fim = v => { if (!terminou) { terminou = true; resolve(v); } };
-    setTimeout(() => fim({ motivo: 'timeout' }), ms);
-    Promise.resolve(p).then(fim, () => fim({ motivo: 'timeout' }));
-  });
-}
 function fraseGoogle(r) {
   if (!r) return '';
   if (r.erro) return String(r.erro);
@@ -539,7 +532,7 @@ function fraseGoogle(r) {
 }
 function prepararAvisoGoogle(r) {
   const motivo = r && r.motivo;
-  const semBotao = motivo === 'sem-client-id' || typeof EntradaGoogle === 'undefined';
+  const semBotao = motivo === 'senha' || motivo === 'sem-client-id' || typeof EntradaGoogle === 'undefined';
   const abrirSenha = semBotao || MOTIVOS_ABRIR_SENHA.includes(motivo);
   AVISO_ENTRADA = { texto: fraseGoogle(r), abrirSenha, semBotao };
   if (abrirSenha) SENHA_ABERTA = true;
@@ -548,10 +541,13 @@ function nomeDoSistema() { return SISTEMA_LAYOUT ? 'Layout' : 'Brief de Mediçã
 function renderEntrando(app) {
   document.title = nomeDoSistema() + ' · Impresilk';
   app.innerHTML =
-    '<div class="tela-login"><div class="cartao-login" role="status" aria-live="polite" aria-busy="true">' +
+    '<div class="tela-login"><div class="cartao-login">' +
     '<img class="logo" src="logo-impresilk.png" alt="Impresilk">' +
-    '<p class="entrando-texto">Entrando…</p>' +
+    '<p class="entrando-texto" role="status">Entrando…</p>' +
+    (ENTRADA_EM_CURSO ? '<button class="login-senha-link" id="lg-usar-senha" type="button">Entrar com usuário e senha</button>' : '') +
     '</div></div>';
+  const atalho = $('#lg-usar-senha');
+  if (atalho) atalho.onclick = () => escolherSenha?.();
 }
 function renderAcessoPainel(app) {
   // Crachá vencido ou ausente cai na tela de login daqui. Sem acesso e falha
@@ -578,15 +574,27 @@ window.addEventListener('storage', e => {
 async function tentarGoogleSilencioso() {
   if (typeof EntradaGoogle === 'undefined') return { motivo: 'sem-client-id' };
   if (AUTH.temCracha()) return { token: AUTH.cracha() };
-  const pendente = EntradaGoogle.entrarSistema('brief', CHAVE_CRACHA);
-  const resultado = await comTeto(pendente, TETO_ENTRADA_MS);
-  const jaTem = !!(resultado && resultado.token) || AUTH.temCracha();
-  pendente.then(r => {
-    if (jaTem || SESSAO || !r || !r.token) return;
-    location.reload();
+  // O botão interrompe a espera já na consulta da configuração. O sinal também
+  // impede a gravação de uma credencial do Google que chegue depois da escolha.
+  const controle = new AbortController();
+  let timer;
+  const alternativa = new Promise(resolve => {
+    const parar = motivo => {
+      resolve({ motivo });
+      controle.abort();
+    };
+    escolherSenha = () => parar('senha');
+    timer = setTimeout(() => parar('timeout'), TETO_ENTRADA_MS);
   });
-  if (jaTem && !(resultado && resultado.token)) return { token: AUTH.cracha() };
-  return resultado;
+  try {
+    const pendente = EntradaGoogle.entrarSistema('brief', CHAVE_CRACHA, controle.signal);
+    return await Promise.race([pendente, alternativa]);
+  } catch (e) {
+    return { motivo: 'timeout' };
+  } finally {
+    clearTimeout(timer);
+    escolherSenha = null;
+  }
 }
 
 function destinoAposLogin(papel) {
@@ -690,6 +698,7 @@ async function boot() {
     prepararAvisoGoogle(resultadoGoogle);
     lerRota();
     renderLogin($('#app'));
+    if (resultadoGoogle?.motivo === 'senha') $('#lg-usuario')?.focus();
     return;
   }
   await ligarServicosDeSessao();

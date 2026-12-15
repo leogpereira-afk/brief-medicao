@@ -40,11 +40,16 @@
     });
   }
 
+  // O botão e a tentativa automática usam a mesma consulta nesta abertura.
+  var pedidoId, validadeId = 0;
   function clientId() {
-    return post({ action: "configGoogle" }).then(function (r) {
+    if (pedidoId && Date.now() < validadeId) return pedidoId;
+    validadeId = Date.now() + 30000;
+    pedidoId = post({ action: "configGoogle" }).then(function (r) {
       var id = r.body && r.body.clientId;
       return typeof id === "string" ? id : "";
     }).catch(function () { return ""; });
+    return pedidoId;
   }
 
   function script() {
@@ -69,12 +74,24 @@
   }
 
   /** credential do Google, ou null se o silêncio não deu. */
-  function silencio(id) {
+  function silencio(id, sinal) {
     return script().then(function (gis) {
+      if (sinal && sinal.aborted) return null;
       return new Promise(function (resolve) {
         var terminou = false;
-        var fim = function (valor) { if (!terminou) { terminou = true; clearTimeout(timer); resolve(valor); } };
-        var timer = setTimeout(function () { fim(null); }, 8000);
+        var cancelar = function () {
+          fim(null);
+          try { gis.cancel(); } catch (e) {}
+        };
+        var fim = function (valor) {
+          if (terminou) return;
+          terminou = true;
+          clearTimeout(timer);
+          if (sinal) sinal.removeEventListener('abort', cancelar);
+          resolve(valor);
+        };
+        if (sinal) sinal.addEventListener('abort', cancelar, { once: true });
+        var timer = setTimeout(cancelar, 8000);
         try {
           gis.initialize({
             client_id: id,
@@ -98,15 +115,20 @@
    * Se não houver crachá e a pessoa não tiver saído de propósito, tenta o Google.
    * Grava só o token do sistema pedido. Devolve { token, motivo, erro }.
    */
-  function entrarSistema(sistema, chave) {
+  function entrarSistema(sistema, chave, sinal) {
+    var cancelado = { motivo: 'cancelado' };
     try { if (localStorage.getItem(chave)) return Promise.resolve({ token: localStorage.getItem(chave) }); }
     catch (e) { /* segue para o Google */ }
     if (semAuto()) return Promise.resolve({ motivo: "sem-auto" });
     return clientId().then(function (id) {
+      if (sinal && sinal.aborted) return cancelado;
       if (!id) return { motivo: "sem-client-id" };
-      return silencio(id).then(function (credential) {
+      return silencio(id, sinal).then(function (credential) {
+        if (sinal && sinal.aborted) return cancelado;
         if (!credential) return { motivo: "silencio" };
         return post({ action: "entrarGoogle", idToken: credential }).then(function (r) {
+          // A pessoa pode ter optado por senha enquanto o servidor respondia.
+          if (sinal && sinal.aborted) return cancelado;
           var token = r.body && r.body.crachas && r.body.crachas[sistema] && r.body.crachas[sistema].token;
           if (r.ok && token) {
             try { localStorage.removeItem(CHAVE_SEM_AUTO); localStorage.setItem(chave, token); } catch (e) {}
