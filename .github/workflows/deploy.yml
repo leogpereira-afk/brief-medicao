@@ -3,7 +3,7 @@ name: Deploy (GitHub Pages)
 # Publica o Brief no GitHub Pages. O backend e o Supabase (Edge Functions
 # brief-sync / brief-mubisys), chamado direto pelo navegador.
 #
-# App vanilla: nao ha build. O passo abaixo so separa o que e SITE do que e
+# App vanilla: a compactação só altera o site preparado. O passo abaixo so separa o que e SITE do que e
 # ferramenta de repositorio (supabase/, scripts/), para nao publicar
 # codigo de servidor junto com a pagina.
 #
@@ -29,6 +29,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Conferir acesso, formulário, layout e uso sem internet
+        run: node --test scripts/test-*.cjs
+
       - name: Separar os arquivos do site
         run: |
           mkdir -p dist
@@ -48,6 +54,9 @@ jobs:
       # Sem enablement: o token do fluxo pode PUBLICAR no Pages, mas nao pode
       # CRIA-lo ("Resource not accessible by integration"). O site foi habilitado
       # uma vez pela API; daqui pra frente o fluxo so publica.
+      - name: Compactar a entrada e verificar os arquivos para uso sem internet
+        run: npm exec --yes --package=esbuild@0.28.2 -- node scripts/compactar.mjs
+
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

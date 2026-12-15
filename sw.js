@@ -3,10 +3,10 @@
 //
 // DISCIPLINA: bump no CACHE (v1 → v2 → …) A CADA deploy, senão os aparelhos
 // ficam presos na versão antiga.
-const CACHE = 'brief-shell-v63';
+const CACHE = 'brief-shell-v64';
 const SHELL = [
   './silk-design.css', './silk-compacto.webp',
-  './', 'index.html', 'layout.html', 'manifest-layout.webmanifest', 'config.js', 'store.js', 'auth.js', 'app.js', 'auth.js?v=56', 'app.js?v=62', 'snippets/entrada-google.js', 'snippets/entrada-google.js?v=62', 'layout-drafts.js?v=61', 'styles.css?v=62', 'pdf.js', 'prancha.js', 'prancha.js?v=60', 'styles.css', 'sw.js',
+  './', 'index.html', 'layout.html', 'manifest-layout.webmanifest', 'config.js', 'store.js', 'auth.js?v=56', 'app.js?v=64', 'snippets/entrada-google.js?v=62', 'layout-drafts.js?v=61', 'styles.css?v=62', 'pdf.js', 'prancha.js?v=64', 'favicon.svg',
   'silk-dashboard.webp', 'manifest.webmanifest', 'logo-impresilk.png', 'logo-impresilk-branco.png',
   'libs/jspdf.umd.min.js', 'libs/pdf-assets.js', 'libs/zip.js',
   'fonts/Poppins-500.woff2', 'fonts/Poppins-600.woff2', 'fonts/Poppins-700.woff2',
@@ -14,27 +14,40 @@ const SHELL = [
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'
 ];
 
-self.addEventListener('install', e => {
-  e.waitUntil((async () => {
-    const c = await caches.open(CACHE);
-    // Assets locais (core): addAll — se algum falhar, o install aborta e o
-    // cache da versão anterior (íntegro) continua valendo.
-    // CDN: allSettled — falha de rede externa não bloqueia a instalação.
-    const core = SHELL.filter(u => !u.startsWith('http'));
-    const cdn  = SHELL.filter(u => u.startsWith('http'));
-    // cache:'reload' por arquivo: sem isto o SW guarda o que estava no cache
-    // HTTP do navegador (o Pages manda max-age=600) e passa a SERVIR a versão
-    // velha até o próximo bump — a equipe não recebe a correção recém-publicada.
-    await c.addAll(core.map(u => new Request(u, { cache: 'reload' })));
-    await Promise.allSettled(cdn.map(u => c.add(u)));
-    self.skipWaiting();
-  })());
-});
+// O build preenche os hashes dos arquivos estáticos. Em desenvolvimento,
+// sem hashes, a instalação continua buscando cada arquivo atualizado.
+const INTEGRIDADE = {};
+async function instalar() {
+  const cache = await caches.open(CACHE);
+  // O cache HTTP pode poupar a segunda transferência. A integridade é
+  // conferida pelo navegador até para respostas locais e para o HTML.
+  const verificar = Object.keys(INTEGRIDADE).length && 'integrity' in Request.prototype;
+  const pedidos = await Promise.all(SHELL.map(async url => {
+    if (!verificar) return new Request(url, {cache:'reload'});
+    const integrity = INTEGRIDADE[url];
+    if (!integrity) throw Error('Recurso sem integridade: ' + url);
+    // Conferir sem rede antes de começar o lote. Um recurso antigo não
+    // interrompe transferências já iniciadas dos demais arquivos.
+    try {
+      const local = await fetch(new Request(url, {integrity, mode:'same-origin', cache:'only-if-cached'}));
+      if (local.ok && !local.redirected && local.status !== 206) {
+        return new Request(url, {integrity, cache:'force-cache'});
+      }
+    } catch { /* Ausente ou divergente. Buscar da origem. */ }
+    return new Request(url, {integrity, cache:'reload'});
+  }));
+  // addAll revalida os bytes e grava tudo ou nada. Mesmo sem espaço em
+  // disco a versão ativa continua com os arquivos de um único pacote.
+  await cache.addAll(pedidos);
+  await self.skipWaiting();
+}
+self.addEventListener('install', e=>e.waitUntil(instalar()));
+
 
 self.addEventListener('activate', e => {
   e.waitUntil((async () => {
     const keys = await caches.keys();
-    await Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k)));
+    await Promise.all(keys.filter(k => k.startsWith('brief-shell-v') && k !== CACHE).map(k => caches.delete(k)));
     await self.clients.claim();
   })());
 });
@@ -44,26 +57,19 @@ self.addEventListener('fetch', e => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
 
-  // Nunca cachear a API: o dado tem que ser o do momento (offline é a fila do
-  // store.js que resolve). O backend é o Supabase.
-  if (url.hostname.endsWith('supabase.co')) return;
-
-  // Network-first: online pega a versão nova e atualiza o cache; offline cai no cache.
+  const base = new URL('./', self.location.href);
+  if (url.origin !== base.origin || !url.pathname.startsWith(base.pathname)) return;
+  const local = url.pathname.slice(base.pathname.length);
+  // Guardar só os arquivos do aplicativo, nunca serviços, anexos ou dados.
+  if (!SHELL.some(x => x.replace(/^\.\//,'').split('?')[0] === local)) return;
   e.respondWith((async () => {
     try {
-      const fresh = await fetch(req);
-      if (fresh && fresh.ok && url.origin === location.origin) {
-        const c = await caches.open(CACHE);
-        c.put(req, fresh.clone());
-      }
-      return fresh;
+      // Só o instalador troca a casca. Uma navegação online não pode
+      // sobrescrever a cópia íntegra se a atualização estiver incompleta.
+      return await fetch(req);
     } catch {
-      const cached = await caches.match(req);
-      if (cached) return cached;
-      if (req.mode === 'navigate') {
-        return (await caches.match('index.html')) || Response.error();
-      }
-      return Response.error();
+      const cache = await caches.open(CACHE);
+      return (await cache.match(req)) || (await cache.match(req,{ignoreSearch:true})) || Response.error();
     }
   })());
 });

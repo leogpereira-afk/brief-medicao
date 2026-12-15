@@ -2512,7 +2512,7 @@ function abrirPreviaLote() {
 // arquivo, e ele é reaproveitado tanto pela prévia quanto pela exportação.
 let _pranchaScript = null;
 function ensureModelos() {
-  if (!_pranchaScript) _pranchaScript = carregarScript('prancha.js?v=58');
+  if (!_pranchaScript) _pranchaScript = carregarScript('prancha.js?v=64');
   return _pranchaScript;
 }
 
